@@ -5,8 +5,9 @@
   directory `.lake/build/cert-cache/<sha256 of the .so>/<entry>_<pid>/` and compiles it with
   `lake env lean`.
 
-  The statement is `Svm.CertifiedElf <.so bytes> <entry>` for a program without stack buffers and
-  `.rodata`, and `Svm.ChainRefines` for the other supported programs.
+  For lowering evidence and empty .rodata, check both Svm.CertifiedElf and
+  Svm.CertifiedOutputs for the exact bytes and entry. Other supported programs
+  retain Svm.ChainRefines.
 
   The generated file imports the module under certification, so its names, macros and elaborators
   can change what that file says (`lean-svm#175`). It is therefore not trusted to judge itself:
@@ -139,6 +140,10 @@ private def dischargeSection (entry : String) (defs : List Name) (param : Nat)
     "theorem certifiedElf_so :\n" ++
     s!"    _root_.LeanSVM.Svm.CertifiedElf suppliedElf _root_.{entry} :=\n" ++
     "  supplied_eq ▸ _root_.LeanSVM.Svm.certifiedElf_of_noRodata fullCert\n" ++
+    s!"    _root_.{entry} certAsm certExtern certNoRodata frontendTcb\n\n" ++
+    "theorem certifiedOutputs_so :\n" ++
+    s!"    _root_.LeanSVM.Svm.CertifiedOutputs suppliedElf _root_.{entry} :=\n" ++
+    "  supplied_eq ▸ _root_.LeanSVM.Svm.certifiedOutputs_of_noRodata fullCert\n" ++
     s!"    _root_.{entry} certAsm certExtern certNoRodata frontendTcb\n\n"
   else
   "theorem chainRefines_so :\n" ++
@@ -374,9 +379,13 @@ def checkStatement (env : Environment) (thm : Name) (so : ByteArray) (entry : Na
   let certified := match thm with
     | .str _ s => s == targetName true
     | _ => false
-  let type ← if certified then
+  let outputs := match thm with
+    | .str _ s => s == "certifiedOutputs_so"
+    | _ => false
+  let type ← if certified || outputs then
     unless info.levelParams.isEmpty do .error s!"{thm} is universe polymorphic"
-    pure (mkApp2 (mkConst ``LeanSVM.Svm.CertifiedElf) (bytesExpr so) (mkConst entry))
+    let pred := if outputs then ``LeanSVM.Svm.CertifiedOutputs else ``LeanSVM.Svm.CertifiedElf
+    pure (mkApp2 (mkConst pred) (bytesExpr so) (mkConst entry))
   else
     unless info.type.getAppFn.isConstOf ``LeanSVM.Svm.ChainRefines && args.size == 6 &&
         info.levelParams.isEmpty do
@@ -464,6 +473,8 @@ def certify (env : Environment) (targetMod : String) (entry : Name)
   let shaThm := Name.str (Name.mkSimple modName) "so_sha256"
   let checkAll : Except String (List Name) := do
     let axs ← checkStatement certEnv thm so entry
+    if statesCertifiedElf res then
+      let _ ← checkStatement certEnv (Name.str (Name.mkSimple modName) "certifiedOutputs_so") so entry
     let shaAxs ← axiomsOf certEnv shaThm
     unless shaAxs.all ([``propext, ``Classical.choice, ``Quot.sound].contains ·) do
       .error s!"unexpected axioms in {shaThm}: {shaAxs}"
@@ -473,6 +484,8 @@ def certify (env : Environment) (targetMod : String) (entry : Name)
   | .ok axs =>
     IO.println ((outs.getLast?.map (·.stdout)).getD "")
     IO.println s!"axioms: {axs}"
+    if statesCertifiedElf res then
+      IO.println s!"kernel-outputs PASS: {modName}.certifiedOutputs_so for .so SHA-256 {sha}"
     IO.println s!"kernel-proof PASS: {thm} for .so SHA-256 {sha}"
     return 0
 

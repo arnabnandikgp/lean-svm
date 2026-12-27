@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 lake build cert-diagnostics lean-svm Examples.CertificateCases LeanSVM.Svm.CertSyscallProg \
   LeanSVM.Compiler.MeaningTcb LeanSVM.Svm.ElfStepBridge Tests.ReturnWindow Tests.ReplayBatch \
-  LeanSVM.Verify.CheckedTransfer Tests.FourSeedTable Tests.ReplyCheck Tests.LogData
+  LeanSVM.Verify.CheckedTransfer Tests.FourSeedTable Tests.ReplyCheck Tests.LogData Tests.OutputStatement
 out=$(mktemp -d .lake/build/diagnostics.XXXXXX)
 echo "Diagnostic evidence in $out"
 bin=.lake/build/bin
@@ -66,5 +66,6 @@ for fn in returned helperReturn; do
   lake env "$bin/lean-svm" certify "$example" "$example.$fn" --so "$out/$fn.so" --kernel-proof \
     | tee "$out/$fn.kernel"
   hash=$(shasum -a 256 "$out/$fn.so" | cut -d' ' -f1)
+  grep -Eq "^kernel-outputs PASS: LsvmKernelCert_[0-9a-f]+\\.certifiedOutputs_so for \\.so SHA-256 $hash$" "$out/$fn.kernel"
   grep -Eq "^kernel-proof PASS: LsvmKernelCert_[0-9a-f]+\\.certifiedElf_so for \\.so SHA-256 $hash$" "$out/$fn.kernel"
 done
