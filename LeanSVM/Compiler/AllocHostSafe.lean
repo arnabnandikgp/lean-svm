@@ -1,7 +1,7 @@
 /-
   LeanSVM.Compiler.AllocHostSafe (`lean-svm#173`): the host-safety check of a program with `alloc`: the log, clock
-  and rent calls, whose pointers the spill check passes, and the two program-address calls, whose arguments
-  `PdaWitness.checkPdaArgs` follows.
+  and rent calls, the two program-address calls and return data. The spill check follows clock and rent writes,
+  `PdaWitness.checkPdaArgs` follows program-address arguments and `checkReturnSites` bounds the payload.
 -/
 import LeanSVM.Compiler.HostSafeCert
 import LeanSVM.Compiler.PdaWitness
@@ -17,17 +17,18 @@ open RuntimeHostSafety RuntimeHostHandlers LowerSyscallFraming HostSafePrimitive
 
 def pdaSyscalls : List String := ["sol_create_program_address", "sol_try_find_program_address"]
 
-/-- A program with `alloc` whose host calls are logs, the clock, the rent and the program-address calls. -/
+/-- A program with `alloc` whose host calls are logs, the clock, rent, program-address calls and setting return data. -/
 def checkAllocSyscalls (p : Program) : Bool :=
-  p.allocates && hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls) p
+  p.allocates && hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data"]) p
 
 /-- A program with `alloc`. Where the clock and the rent are written, the spill check has checked (`sysvarPtrOk`);
 the arguments of the program-address calls are followed by `checkPdaArgs`, which takes its input pointers from the
-spill certificate. -/
+spill certificate. Every reached return-data read must be between the frames and the hidden cell. -/
 def checkHostSafeAlloc (fcert : FrameLayoutCert) (ec : FuncCert) (hs : List FuncCert) (initStackSp : Int)
     (scert : SpillProgCert) (p : Program) : Bool :=
-  checkAllocSyscalls p && (hasOnlySyscallsIn staticHostSyscalls p ||
-    PdaWitness.checkPdaArgs (spillSites fcert ec hs initStackSp scert p PdaWitness.isPdaSym) p)
+  checkAllocSyscalls p && ((hasOnlySyscallsIn staticHostSyscalls p ||
+    PdaWitness.checkPdaArgs (spillSites fcert ec hs initStackSp scert p PdaWitness.isPdaSym) p) &&
+    checkReturnSites fcert ec hs initStackSp scert p)
 
 theorem syscallRodataOk_of_checkAllocSyscalls {fcert : FrameLayoutCert} {scert : SpillProgCert} {p : Program}
     {ec : FuncCert} {hs : List FuncCert} {initStackSp : Int} {x : Input}
@@ -36,6 +37,21 @@ theorem syscallRodataOk_of_checkAllocSyscalls {fcert : FrameLayoutCert} {scert :
   simp only [checkAllocSyscalls, Bool.and_eq_true] at hAlloc
   exact Or.inr ⟨checkSpillProgFrame_allocLo hProg hAlloc.1,
     fun _ _ _ _ _ _ _ hr => syscall_sym_mem_of_hasOnlySyscallsIn hAlloc.2 hr⟩
+
+/-- Every address read by the host is above the spill frames and below
+the hidden counter. The induction follows the runtime byte reader. -/
+theorem return_visible {floor : Nat} {addr : UInt64} {len : Nat} {R : UInt64 → Prop}
+    (outside : ∀ a, R a → a.toNat < floor ∨ stackCell.toNat ≤ a.toNat)
+    (low : floor ≤ addr.toNat) (high : addr.toNat + len ≤ stackCell.toNat) :
+    BytesVisible R addr len := by
+  induction len generalizing addr with
+  | zero => trivial
+  | succ n ih =>
+    have cell : stackCell.toNat = 8590196728 := by decide
+    have step : (addr + 1).toNat = addr.toNat + 1 := by
+      rw [UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt (by omega)]
+    exact ⟨fun h => by have := outside addr h; omega, ih (by omega) (by omega)⟩
+
 /-- `HostSafePriv` of a program with `alloc`: the pointers are those the spill check passed. -/
 theorem hostSafe_of_checkHostSafeAlloc {fcert : FrameLayoutCert} {scert : SpillProgCert} {p : Program}
     {ec : FuncCert} {hs : List FuncCert} {x : Input}
@@ -60,7 +76,7 @@ theorem hostSafe_of_checkHostSafeAlloc {fcert : FrameLayoutCert} {scert : SpillP
     intro isPda
     refine PdaWitness.pdaArgs_safe_of_spill walk? hWalk ?_ hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero some
       hr isPda hActive hD (fun _ h => Or.inl h) agree
-    refine (Bool.or_eq_true _ _ |>.mp hAlloc.2).resolve_left fun static => ?_
+    refine (Bool.or_eq_true _ _ |>.mp hAlloc.2.1).resolve_left fun static => ?_
     have mem := syscall_sym_mem_of_hasOnlySyscallsIn static (reach_to_irReach hr.toReach)
     simp only [PdaWitness.isPdaSym, Bool.or_eq_true, beq_iff_eq] at isPda
     rcases isPda with rfl | rfl
@@ -85,18 +101,24 @@ theorem hostSafe_of_checkHostSafeAlloc {fcert : FrameLayoutCert} {scert : SpillP
     rwa [at_] at this
   simp only [staticHostSyscalls, pdaSyscalls, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil,
     or_false] at allowed
-  rcases allowed with rfl | rfl | rfl | rfl | rfl | rfl
+  rcases allowed with rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · trivial
   · trivial
   · exact fun _ _ _ => apart 40 rfl
   · exact fun _ _ _ => apart 24 rfl
   · exact pda rfl
   · exact pda rfl
+  · intro _ _
+    obtain ⟨low, high⟩ := reach_return_window walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero
+      hr hAlloc.2.2
+    obtain ⟨_, below, _⟩ := reach_alloc_inside walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero some
+    exact return_visible (fun a h => .inl (below a (hPrivEq ▸ hD a h))) low high
 
 end LeanSVM.Compiler.HostSafeCert
 
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM do
+  LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.HostSafeCert.return_visible"
   LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.HostSafeCert.checkHostSafeAlloc"
   LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.HostSafeCert.syscallRodataOk_of_checkAllocSyscalls"
   LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.HostSafeCert.hostSafe_of_checkHostSafeAlloc"

@@ -983,9 +983,8 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
     unless HostSafeCert.checkHostSafeAlloc layout res.entryCert res.helperCerts sp spillCert res.optProg &&
         HostSafeCert.checkHostSafeAlloc cellFrame (CellCheck.noSpill norm.entry)
           (norm.helpers.toList.map CellCheck.noSpill) sp cellSpill norm do
-      throw ("renderCursorCertModule: a program with a stack allocation may call log, clock, rent and the " ++
-        "program-address " ++
-        "calls only, and these with seeds and results in one block's buffer or the input")
+      throw ("renderCursorCertModule: unsupported host call or unproved pointer in a program with a stack allocation. " ++
+        "Check clock, rent, log, program-address arguments and constant-length return buffers.")
   unless RuntimeFrameSafety.checkFrameLayout layout res.optProg do
     throw "renderCursorCertModule: synthesized FrameLayoutCert failed checkFrameLayout"
   unless RuntimeFrameSafety.checkCertFrames layout res.entryCert res.helperCerts do

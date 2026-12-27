@@ -276,6 +276,16 @@ theorem evalIRStmt_keeps_cell {s : Stmt} {ir ir' : IRState} {a : UInt64} (hna : 
       | cases he; rfl
       | cases he
 
+theorem setReturnData_keeps_mem {args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64}
+    {mem mem' : UInt64 → UInt8} {md md' : CompileProofs.SvmMeta} {rv : UInt64}
+    (run : CompileProofs.solanaSyscallSem.call "sol_set_return_data" args mem md = some (rv, mem', md')) :
+    mem' = mem := by
+  simp only [CompileProofs.solanaSyscallSem] at run
+  obtain ⟨s', step, rfl⟩ := unit_some run
+  unfold sysSetReturnData at step
+  split at step <;> cases step
+  rfl
+
 /-- The host calls after which the stack cell is unchanged: every span that they write is below it. What they read is
 not the business of this check. A call that is not listed is refused. -/
 def syscallKeepsCell (spHi : Int) (env : SpillEnv) (sym : String) (args : Array VReg) : Bool :=
@@ -286,7 +296,7 @@ def syscallKeepsCell (spHi : Int) (env : SpillEnv) (sym : String) (args : Array 
     | .range _ h | .bits _ h _ _ => decide (0 ≤ h) && check h.toNat
     | _ => false
   match sym with
-  | "sol_log_64_" | "sol_log_compute_units_" => true
+  | "sol_log_64_" | "sol_log_compute_units_" | "sol_set_return_data" => true
   | "sol_memset_" => upTo 2 fun n => cellSpan spHi (a 0) n
   | "sol_get_clock_sysvar" => cellSpan spHi (a 0) 40
   | "sol_get_rent_sysvar" => cellSpan spHi (a 0) 24
@@ -351,6 +361,7 @@ theorem solanaSyscallSem_keeps_cell {sp spHi frameLo : Int} {env : SpillEnv} {sy
   · simp only [CompileProofs.solanaSyscallSem, sysLogComputeUnits] at hSys
     cases hSys
     rfl
+  · exact congrFun (setReturnData_keeps_mem hSys) a
   · obtain ⟨n, le, ok⟩ := bounded 2 _ hOk
     simp only [CompileProofs.solanaSyscallSem] at hSys
     obtain ⟨s', hR, rfl⟩ := unit_some hSys

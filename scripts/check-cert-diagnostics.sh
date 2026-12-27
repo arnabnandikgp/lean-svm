@@ -2,7 +2,8 @@
 # Check a positive, an ELF mismatch, and failures at separate compiler stages.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-lake build cert-diagnostics lean-svm Examples.CertificateCases LeanSVM.Svm.CertSyscallProg
+lake build cert-diagnostics lean-svm Examples.CertificateCases LeanSVM.Svm.CertSyscallProg \
+  LeanSVM.Compiler.MeaningTcb LeanSVM.Svm.ElfStepBridge Tests.ReturnWindow
 out=$(mktemp -d .lake/build/diagnostics.XXXXXX)
 echo "Diagnostic evidence in $out"
 bin=.lake/build/bin
@@ -40,8 +41,13 @@ grep -Fq 'syscall=sol_memcmp_' "$out/compare.log"
 probe "$example" helper 0
 grep -Fxq 'ok cell.spill' "$out/helper.log"
 for fn in returned helperReturn; do
-  probe "$example" "$fn" 2
-  grep -Fxq 'ok strict' "$out/$fn.log"
-  grep -Fxq 'rejected cell.spill' "$out/$fn.log"
-  grep -Fxq 'rejected cell.hostCalls' "$out/$fn.log"
+  lake env "$bin/lean-svm" build "$example" "$example.$fn" --certify -o "$out/$fn.so"
+  probe "$example" "$fn" 0 "$out/$fn.so"
+  for stage in strict cell.spill cell.host emitted.spill emitted.host; do
+    grep -Fxq "ok $stage" "$out/$fn.log"
+  done
+  lake env "$bin/lean-svm" certify "$example" "$example.$fn" --so "$out/$fn.so" --kernel-proof \
+    | tee "$out/$fn.kernel"
+  hash=$(shasum -a 256 "$out/$fn.so" | cut -d' ' -f1)
+  grep -Eq "^kernel-proof PASS: LsvmKernelCert_[0-9a-f]+\\.certifiedElf_so for \\.so SHA-256 $hash$" "$out/$fn.kernel"
 done
