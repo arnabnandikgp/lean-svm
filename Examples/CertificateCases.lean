@@ -1,4 +1,5 @@
 import LeanSVM.Runtime
+import LeanSVM.LogData
 
 /-! Small compiler fixtures. Their input pointer denotes prearranged test
 bytes. These are not application handlers. -/
@@ -27,6 +28,12 @@ def helperReturn (input : Ptr) : SolanaM Unit := do
   let out ← stackAlloc 8
   writeWord input out
   sysSetReturnData out 8
+
+def binaryEvent (input : Ptr) : SolanaM Unit := do
+  let buf ← stackAlloc 16
+  storeU64 buf 0 input
+  storeU64 buf 8 3
+  sysLogData buf 1
 
 def readReply (_input : Ptr) : SolanaM Unit := do
   let out ← stackAlloc 40

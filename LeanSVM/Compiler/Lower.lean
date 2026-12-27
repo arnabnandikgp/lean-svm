@@ -15,6 +15,7 @@ import Lean
 import Lean.Compiler.LCNF.Basic
 import Lean.Compiler.LCNF.PhaseExt
 import LeanSVM.Runtime
+import LeanSVM.LogData
 import LeanSVM.Rodata
 import LeanSVM.Compiler.IR
 import LeanSVM.Compiler.ReplacedCode
@@ -1453,7 +1454,7 @@ def hardwareIntrinsicRuntimeArity? : Name → Option Nat
   | ``LeanSVM.rawLoadU8 | ``LeanSVM.rawLoadU16 | ``LeanSVM.rawLoadU32 | ``LeanSVM.rawLoadU64
   | ``LeanSVM.rawStackAlloc | ``LeanSVM.sysLog | ``LeanSVM.sysGetClock | ``LeanSVM.sysGetRent => some 1
   | ``LeanSVM.rawStoreU8 | ``LeanSVM.rawStoreU16 | ``LeanSVM.rawStoreU32 | ``LeanSVM.rawStoreU64
-  | ``LeanSVM.sysSetReturnData => some 2
+  | ``LeanSVM.sysLogData | ``LeanSVM.sysSetReturnData => some 2
   | ``LeanSVM.sysLogComputeUnits => some 0
   | ``LeanSVM.sysMemcpy | ``LeanSVM.sysMemset | ``LeanSVM.sysSha256 | ``LeanSVM.sysKeccak256
   | ``LeanSVM.sysBlake3 | ``LeanSVM.sysGetReturnData => some 3
@@ -1693,6 +1694,11 @@ private def tryLowerPrimitiveBody (baseName : Name) (isRedArg : Bool) (vals nonE
     let res ← freshVReg
     emit (.syscall (some res) "sol_get_rent_sysvar" #[r0])
     return some (.ctorVal 0 #[.reg res, .erased])
+  | ``LeanSVM.sysLogData =>
+    let r0 ← valToReg (vals.getD 0 .erased)
+    let r1 ← valToReg (vals.getD 1 .erased)
+    emit (.syscall none "sol_log_data" #[r0, r1])
+    return some (.ctorVal 0 #[.erased, .erased])
   | ``LeanSVM.sysSetReturnData =>
     let r0 ← valToReg (vals.getD 0 .erased)
     let r1 ← valToReg (vals.getD 1 .erased)
@@ -2152,7 +2158,7 @@ private def isNonPointerPropagatingPrim (baseName : Name) : Bool :=
   baseName == ``LeanSVM.rawStoreU8 || baseName == ``LeanSVM.rawStoreU16 ||
   baseName == ``LeanSVM.rawStoreU32 || baseName == ``LeanSVM.rawStoreU64 ||
   baseName == ``LeanSVM.sysLog || baseName == ``LeanSVM.sysLog64 ||
-  baseName == ``LeanSVM.sysLogComputeUnits ||
+  baseName == ``LeanSVM.sysLogComputeUnits || baseName == ``LeanSVM.sysLogData ||
   baseName == ``LeanSVM.sysMemset || baseName == ``LeanSVM.sysMemcmp ||
   baseName == ``LeanSVM.sysSha256 || baseName == ``LeanSVM.sysKeccak256 ||
   baseName == ``LeanSVM.sysBlake3 || baseName == ``LeanSVM.sysSecp256k1Recover ||
@@ -2691,6 +2697,7 @@ private def syscallBufs (sym : String) (len : Nat → Nat → Option (Nat × Nat
     List (Nat × Option (Nat × Nat) × Bool) :=
   let fixed (n : Nat) : Option (Nat × Nat) := some (n, n)
   if sym == "sol_log_" || sym == "sol_set_return_data" then [(0, len 1 1, false)]
+  else if sym == "sol_log_data" then [(0, len 1 16, false)]
   else if sym == "sol_memcpy_" || sym == "sol_memmove_" then [(0, len 2 1, true), (1, len 2 1, false)]
   else if sym == "sol_memset_" then [(0, len 2 1, true)]
   else if sym == "sol_memcmp_" then [(0, len 2 1, false), (1, len 2 1, false), (3, fixed 4, true)]
@@ -2719,7 +2726,7 @@ private def syscallCondWrites (sym : String) : List Nat :=
 
 /-- Syscalls that also read memory through pointers stored in their buffers. -/
 private def isDescriptorSyscall (sym : String) : Bool :=
-  sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3" ||
+  sym == "sol_log_data" || sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3" ||
   sym == "sol_create_program_address" || sym == "sol_try_find_program_address" ||
   sym == "sol_invoke_signed_c"
 
@@ -5488,7 +5495,7 @@ private def stackEscapeAnalysisFrame (f : Func) (valRegs : Array VReg)
             st := st.store (st.mask (a 0)) (localSpanOf factOf (a 0) 0 n?)
               (symOffOf factOf (a 0) 0) n? st.unknownSt
               "copies a stackAlloc-derived pointer from return data into memory outside its own frame"
-          else if sym == "sol_log_" || sym == "sol_log_64_" || sym == "sol_log_compute_units_" ||
+          else if sym == "sol_log_data" || sym == "sol_log_" || sym == "sol_log_64_" || sym == "sol_log_compute_units_" ||
               sym == "sol_memcmp_" || sym == "sol_sha256" || sym == "sol_keccak256" ||
               sym == "sol_blake3" || sym == "sol_secp256k1_recover" ||
               sym == "sol_get_clock_sysvar" || sym == "sol_get_rent_sysvar" ||

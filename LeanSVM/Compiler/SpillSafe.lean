@@ -417,7 +417,7 @@ private def spillSysWrites (s : SpillState) (sym : String) (args : Array SpillVa
         (spillRead s (info.shift 24) 8, 10485760)]
     return writes
   else if sym == "sol_log_" || sym == "sol_log_64_" || sym == "sol_log_compute_units_" ||
-      sym == "sol_set_return_data" then some #[]
+      sym == "sol_log_data" || sym == "sol_set_return_data" then some #[]
   else none
 private def spillEdges : Term → Array (BlockId × Array VReg)
   | .br _ t a e c | .brCmp _ _ _ t a e c | .brCmpImm _ _ _ t a e c => #[(t, a), (e, c)]

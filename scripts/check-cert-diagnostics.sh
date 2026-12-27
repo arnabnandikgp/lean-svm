@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 lake build cert-diagnostics lean-svm Examples.CertificateCases LeanSVM.Svm.CertSyscallProg \
   LeanSVM.Compiler.MeaningTcb LeanSVM.Svm.ElfStepBridge Tests.ReturnWindow Tests.ReplayBatch \
-  LeanSVM.Verify.CheckedTransfer Tests.FourSeedTable Tests.ReplyCheck
+  LeanSVM.Verify.CheckedTransfer Tests.FourSeedTable Tests.ReplyCheck Tests.LogData
 out=$(mktemp -d .lake/build/diagnostics.XXXXXX)
 echo "Diagnostic evidence in $out"
 bin=.lake/build/bin
@@ -37,6 +37,14 @@ probe "$upstream" invokeEntry 2
 grep -Fq 'unsupported sol_invoke_signed_c ' "$out/invokeEntry.log"
 probe "$example" readReply 2
 grep -Fq 'unsupported sol_get_return_data ' "$out/readReply.log"
+lake env "$bin/lean-svm" build "$example" "$example.binaryEvent" -o "$out/event.so"
+probe "$example" binaryEvent 2 "$out/event.so"
+grep -Fq 'unsupported sol_log_data ' "$out/binaryEvent.log"
+if lake env "$bin/lean-svm" certify "$example" "$example.binaryEvent" --so "$out/event.so" --kernel-proof >"$out/binaryEvent.kernel" 2>&1; then
+  echo "Unexpected proof for binary logs. Review the supported-call boundary." >&2
+  exit 1
+fi
+grep -Fq 'Strict lowering certification failed' "$out/binaryEvent.kernel"
 probe "$example" compare 2
 grep -Fxq 'ok strict' "$out/compare.log"
 grep -Fq 'unsupported sol_memcmp_ ' "$out/compare.log"
