@@ -1,0 +1,13 @@
+# C09 four-seed transfer
+
+Run `bash scripts/check-checked-deposit.sh vault` from the compiler root on the pinned toolchain. The gate binds the 2,928-byte sBPF v3 ELF to SHA-256 `24014ba536cda12df49fac2943c26c127b69e0dae8363aacb7187d46ad1b2650`. Both byte and output certificates are required, followed by a separate Lean application of the payment theorem to those bytes. The default command without an argument still checks [C08](CheckedDeposit.md).
+
+This isolated [entry](VaultTransfer.lean) uses five nonduplicate slots in source, mint, destination, authority and classic SPL Token order. It requires a destination key of 32 bytes each equal to 16, and an unsigned authority header. It takes a positive amount as LE64 followed by domain LE16, shard LE16, bump and three zero bytes. It calls TransferChecked at six decimals. Only use synthetic accounts. The caller supplies the parameters. There is no customer ledger, withdrawal entitlement, independent venue state or check for a canonical bump.
+
+## What the certificate covers
+
+1. The [table proof](VaultTransferTable.lean) locates the four account pointers, payload words and ten descriptor words in 128 bytes. The [guard proof](VaultTransferProof.lean) takes every slot from the strict input parser and covers failures too. It uses the same 344-byte inner call frame as the existing SPL helper.
+2. The [signer proof](VaultTransferSigner.lean) decodes the staged group at invocation, allowing arbitrary writes within the inner frame. The four slices are `vault_auth` (10 bytes), domain (2), shard (2) and bump (1). The runtime check establishes the authority key under the caller program ID. The derivation and curve test use the runtime definitions.
+3. The [machine theorem](VaultTransferEffect.lean) requires `ElfRan`, the SPL policy, 472 bytes of stack room, canonical distinct transfer geometry, no outer signer on the four token slots and no source delegate. A successful execution uses that derived owner, credits the fixed recipient exactly the requested amount, debits it from the writable source and preserves the sum over natural numbers. A source refusal excludes machine success. Halting, exact failure codes and the runtime's rollback behavior are separate questions. The automatic read-bounds check remains open.
+
+The first replay stopped in `svm_same` when a search for conditionals visited a partial application. The proof tactic now checks the full arity before reading the condition. The kernel still checks the produced proof. Regressions include the complete C09 entry, the original transaction-signer transfer and the diagnostic controls.

@@ -4538,7 +4538,7 @@ private theorem mirrorExecTransferChecked_general_core
   · unfold splState SPL_TOKEN_STATE_OFF SvmState.readU8; rw [← hAboveEq _ (by omega)]; exact hSrcSt
   · unfold splState SPL_TOKEN_STATE_OFF SvmState.readU8; rw [← hAboveEq _ (by omega)]; exact hDstSt
 
-private theorem transferChecked_general_from_prelude
+theorem transferChecked_general_from_prelude
     {hCpi : VerifyCpiHandler}
     (hModel : ∀ mem inv, isSplTokenV1Inv mem inv → mem inv.dataPtr = 12 → hCpi mem inv = defaultCpiHandler mem inv)
     {tokProg source mint dest authority : AccountView} {a signersPtr : Ptr}

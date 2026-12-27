@@ -33,7 +33,7 @@ decreasing_by
     UInt64.toNat_one]
   omega
 
-private theorem parse_quiet (p : Ptr) : Quiet (Input.parseStrict5 p) := by
+theorem parse_quiet (p : Ptr) : Quiet (Input.parseStrict5 p) := by
   have parse : Quiet (Input.parse5 p) := by
     unfold Input.parse5
     exact Quiet.bind (loadU64_quiet _) fun _ => Quiet.bind (require_quiet _ _) fun _ =>
@@ -58,7 +58,7 @@ private def payment : SplTransferCall (Fin 5) UInt64 Unit where
   decimals := fun _ => 6
   programs := .classic
 
-private theorem unchanged {b : Bool} {e : UInt64} {s t : SvmState} {u : Unit}
+theorem unchanged {b : Bool} {e : UInt64} {s t : SvmState} {u : Unit}
     (h : SolanaM.require b e s = .ok u t) : t = s := by
   cases b <;> cases h
   rfl

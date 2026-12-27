@@ -1561,7 +1561,8 @@ def merge? (env : Env) (goals : Array MVarId) : MetaM (Option MVarId) := do
     -- A condition that decides the source may be known by its consequences later: `a ≠ 0` where the jumps with `a = 0`
     -- know `b`, and `b` turns out to be false.
     for (c, sides) in paths.conditions do
-      unless sides.size == goals.size && (body.find? fun e => e.isAppOf ``ite && e.getArg! 1 == c).isSome do continue
+      -- Expr.find? also visits the function and partial applications of each conditional.
+      unless sides.size == goals.size && (body.find? fun e => e.isAppOfArity ``ite 5 && e.getArg! 1 == c).isSome do continue
       for side in [true, false] do
         let there := (sides.filter (·.2.1 == side)).map (·.1)
         let a := if side then c else mkNot c

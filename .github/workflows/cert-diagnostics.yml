@@ -32,3 +32,8 @@ jobs:
           DEPOSIT_JOBS: '2'
           LEAN_NUM_THREADS: '2'
         run: bash scripts/check-checked-deposit.sh
+      - name: Check the four-seed vault signer and exact payment
+        env:
+          DEPOSIT_JOBS: '2'
+          LEAN_NUM_THREADS: '2'
+        run: bash scripts/check-checked-deposit.sh vault

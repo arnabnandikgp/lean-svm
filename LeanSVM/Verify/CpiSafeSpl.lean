@@ -31,7 +31,7 @@ def splNeed : Nat := 104 + 344
 
 open LeanSVM.CPI in
 /-- The text of the shared function of `CPI`, which is private there: the same, so equal to it by unfolding. -/
-private def execText (tokProg : AccountView) (accs4Ptr : Ptr)
+def execText (tokProg : AccountView) (accs4Ptr : Ptr)
     (amount : UInt64) (decimals : UInt8) (signersPtr : Ptr) : SolanaM Unit := do
   let source    ← loadU64 accs4Ptr 0
   let mint      ← loadU64 accs4Ptr 8
@@ -143,7 +143,7 @@ private theorem field {buf : Ptr} {k : UInt64} (top : buf.toNat + k.toNat ≤ st
   exact add_toNat (by omega)
 
 /-- The call, when the four account pointers are stored at `a4`. -/
-private theorem exec_same (covers : ∀ m inv, Seen cpiPriv m inv → C m inv) {accs : List AccountView} {s : SvmState}
+theorem exec_same (covers : ∀ m inv, Seen cpiPriv m inv → C m inv) {accs : List AccountView} {s : SvmState}
     (holds : Holds accs s) {tokProg source mint dest authority : AccountView} {a4 : Ptr} {amount : UInt64}
     {decimals : UInt8} {signers : Ptr} (tokIn : tokProg ∈ accs) (sourceIn : source ∈ accs) (mintIn : mint ∈ accs)
     (destIn : dest ∈ accs) (authorityIn : authority ∈ accs)
