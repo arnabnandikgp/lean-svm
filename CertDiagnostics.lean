@@ -29,6 +29,21 @@ private def showNode (ctx : LowerCtx) (n : LowerNode) : IO Unit := do
     IO.println s!"  syscall={sym} shape={OrdinaryLift.Effects.checkSyscall ctx n} abi={checkSafeSyscallABI ctx n}"
   | _ => pure ()
 
+/-- Report log-table and buffer checks separately even if another obligation
+already rejects the program. These are diagnostics, never proof inputs. -/
+private def memoryChecks (where_ : String) (layout : RuntimeFrameSafety.FrameLayoutCert) (ec : FuncCert)
+    (hs : List FuncCert) (sp : Int) (sc : SpillProgCert) (p : Program) : IO Unit := do
+  let floor := AllocBound.frameTop layout.maxDepth
+  let tables := spillSites layout ec hs sp sc p PdaWitness.isLog
+  report (where_ ++ ".logFields") (PdaWitness.checkLogArgs tables p sc floor)
+  let sites := spillSites layout ec hs sp sc p ReplySites.want
+  report (where_ ++ ".buffers") (sites.all (ReplySites.check floor))
+  for site in sites do
+    unless ReplySites.check floor site do
+      let (_, sym, args) := site.1
+      let facts := args.map site.2.get
+      IO.println s!"rejected {where_}.buffer {sym} args={repr args} facts={repr facts}"
+
 /-- Split the conjunction in validateCellWith only for reporting. -/
 private def explainLower (ctx : LowerCtx) : IO Unit := do
   let p := ctx.target
@@ -106,6 +121,7 @@ private def cells (raw : Program) : IO Bool := do
   report "cell.hostCalls" (HostSafeCert.checkAllocSyscalls p)
   let host := HostSafeCert.checkHostSafeAlloc layout ec hs sp sc p
   report "cell.host" host
+  unless host do memoryChecks "cell" layout ec hs sp sc p
   return common.all Prod.snd && spill && host
 
 private def emitted (r : CertifiedCompileResult) : IO Bool := do
@@ -120,6 +136,7 @@ private def emitted (r : CertifiedCompileResult) : IO Bool := do
   let host := HostSafeCert.checkHostSafeAlloc layout r.entryCert r.helperCerts sp sc p
   report "emitted.spill" spill
   report "emitted.host" host
+  unless host do memoryChecks "emitted" layout r.entryCert r.helperCerts sp sc p
   return spill && host
 
 /-- A refusal has a different status from a broken invocation. -/

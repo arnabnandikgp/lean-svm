@@ -8,6 +8,7 @@
   read there (`SpillReachability.spillSites`). At a call, every seed descriptor is one of the stored words.
 -/
 import LeanSVM.Compiler.WitnessCommon
+import LeanSVM.Compiler.ReplySites
 
 set_option autoImplicit false
 
@@ -463,25 +464,35 @@ private theorem checkStmts_append {room : HostCall → VReg → Nat} {known : Ho
     simp only [List.cons_append, checkStmts, Bool.and_eq_true] at h
     exact checkStmts_append pre suf (step F s) h.2
 
-private def LocOk (floor : Nat) (f : Func) (ir : IRState) : Location → Prop
+private def blank : Facts := ⟨[], [], 0⟩
+
+private theorem blank_ok {floor : Nat} {ir : IRState} : ∃ base, Ok floor base blank ir :=
+  ⟨0, Or.inl rfl, Nat.zero_le _, Nat.zero_le _, (fun _ _ hl => nomatch hl), fun _ _ hl => nomatch hl⟩
+
+private def StartValid (p : Program) (ec : FuncCert) (hs : List FuncCert) (x : Input)
+    (floor : Nat) (start : Func → Block → Facts) : Prop :=
+  ∀ f fc d saved D bid ir env b, ReachD p ec hs x f fc d saved D (.block bid) ir env →
+    findBlock? f.blocks.toList bid = some b → ∃ base, Ok floor base (start f b) ir
+
+private def LocOk (floor : Nat) (start : Func → Block → Facts) (f : Func) (ir : IRState) : Location → Prop
   | .block _ => True
   | .stmts ss => ∃ b ∈ f.blocks.toList, ∃ pre, b.stmts.toList = pre ++ ss ∧
-      ∃ base, Ok floor base (pre.foldl step ⟨[], [], 0⟩) ir
+      ∃ base, Ok floor base (pre.foldl step (start f b)) ir
 
 private theorem findHelper_mem {hs : List Func} {name : String} {h : Func} (found : findHelper? hs name = some h) :
     h ∈ hs := by
   unfold findHelper? at found
   exact List.mem_of_find?_eq_some found
 
-private theorem reach_inv {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input} {floor : Nat}
+private theorem reach_inv (start : Func → Block → Facts) {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input} {floor : Nat}
     {f fc d saved D loc ir env} (hA : AllocInside p ec hs x floor)
+    (valid : StartValid p ec hs x floor start)
     (hr : ReachD p ec hs x f fc d saved D loc ir env) :
-    f ∈ p.entry :: p.helpers.toList ∧ LocOk floor f ir loc := by
+    f ∈ p.entry :: p.helpers.toList ∧ LocOk floor start f ir loc := by
   induction hr with
   | entry => exact ⟨List.mem_cons_self, trivial⟩
-  | body _ hFind ih =>
-    refine ⟨ih.1, _, List.mem_of_find?_eq_some hFind, [], rfl, 0, Or.inl rfl, Nat.zero_le _, Nat.zero_le _,
-      (fun _ _ hl => nomatch hl), fun _ _ hl => nomatch hl⟩
+  | body reach hFind ih =>
+    exact ⟨ih.1, _, List.mem_of_find?_eq_some hFind, [], rfl, valid _ _ _ _ _ _ _ _ _ reach hFind⟩
   | @plain _ _ _ _ _ s _ _ _ _ hPrev hEval ih =>
     obtain ⟨hf, b, hb, pre, hEq, base, hOk⟩ := ih
     refine ⟨hf, b, hb, pre ++ [s], by simp [hEq], ?_⟩
@@ -748,7 +759,8 @@ theorem pdaArgs_safe {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Inp
     (agree : MemAgreeOutside D ir.mem machMem) :
     SyscallArgsSafe D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved) priv sym (evalCallArgs ir args) env
       ir.mem machMem := by
-  obtain ⟨hf, b, hb, pre, hEq, base, hOk⟩ := reach_inv hA hr
+  obtain ⟨hf, b, hb, pre, hEq, base, hOk⟩ := reach_inv (fun _ _ => blank) hA
+    (fun _ _ _ _ _ _ _ _ _ _ _ => blank_ok) hr
   have hChk : checkStmts (siteRoom sites) (siteConst sites) ⟨[], [], 0⟩ b.stmts.toList = true := by
     unfold checkPdaArgs at hC
     exact List.all_eq_true.mp (List.all_eq_true.mp hC f hf) b hb
@@ -808,9 +820,85 @@ def checkLogs (room : HostCall → VReg → Nat) (known : HostCall → VReg → 
       | _ => true
     ok && checkLogs room known (step F s) rest
 
-def checkLogArgs (sites : List (HostCall × SpillEnv)) (p : Program) : Bool :=
+private def logSize : SpillVal → Nat
+  | .regionPtr _ hi _ off => (hi - off).toNat
+  | _ => 0
+
+/-- A helper may have allocated its log buffer before branching. Start with
+only the register and extent that the frame proof establishes on entry to
+this block. The descriptor words must still be established in this block. -/
+def logStartAt (floor : Nat) (e : SpillEnv) (b : Block) : Facts :=
+  let r? := b.stmts.toList.findSome? fun
+    | .syscall _ "sol_log_data" args => args[0]?
+    | _ => none
+  match r? with
+  | some r =>
+    let size := logSize (e.get r)
+    if size ≤ maxOff ∧ ReplySites.buffer floor (e.get r) size = true then
+      ⟨[(r, .buf 0)], [], size⟩
+    else blank
+  | none => blank
+
+def logStart (p : Program) (scert : SpillProgCert) (floor : Nat) (f : Func) (b : Block) : Facts :=
+  if f.labelPrefix = p.entry.labelPrefix then blank else
+  match lookupKey scert.helpers f.labelPrefix with
+  | some fc => match lookupKey fc.blocks b.id with
+    | some e => logStartAt floor e b
+    | none => blank
+  | none => blank
+
+private theorem logStartAt_ok {floor : Nat} {ir : IRState} {walk? : Option SpillWalkSpec}
+    {frameLo : Int} {e : SpillEnv} {clean : Bool} (b : Block)
+    (m : SpillEnvModels (ir.stackPtr.toNat : Int) frameLo e ir walk? clean) :
+    ∃ base, Ok floor base (logStartAt floor e b) ir := by
+  unfold logStartAt
+  dsimp only
+  split
+  · rename_i r _
+    split
+    · rename_i valid
+      refine with_envModels_reg_val m r fun _ model => ?_
+      have room := ReplySites.buffer_sound model valid.2
+      refine ⟨ir.vregs r, Or.inr room, Nat.le_trans (Nat.le_add_right ..) room.2, valid.1, ?_,
+        fun _ _ h => nomatch h⟩
+      intro q v h
+      simp only [List.mem_singleton, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      refine And.intro (by decide) (And.intro ?_ ?_)
+      · exact fun _ bad => nomatch bad
+      · exact (UInt64.add_zero _).symm
+    · exact blank_ok
+  · exact blank_ok
+
+private theorem logStart_valid {fcert scert p ec hs} {x : Input}
+    (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hProg : checkSpillProgFrame fcert ec hs x.initStackSp.toNat scert p = true)
+    (hPrivEq : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hInit : SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
+    (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
+    (floor : Nat) : StartValid p ec hs x floor (logStart p scert floor) := by
+  intro f fc d saved D bid ir env b reach found
+  unfold findBlock? at found
+  have eq := List.find?_some found
+  simp only [beq_iff_eq] at eq
+  subst bid
+  unfold logStart
+  split
+  · exact blank_ok
+  next other =>
+    obtain ⟨sfc, e, lookup, block, m⟩ :=
+      reach_helper_block_env walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero reach other
+    rw [lookup]
+    simp only [block]
+    exact logStartAt_ok b m
+
+def checkLogArgs (sites : List (HostCall × SpillEnv)) (p : Program) (scert : SpillProgCert) (floor : Nat) : Bool :=
   (p.entry :: p.helpers.toList).all fun f =>
-    f.blocks.toList.all fun b => checkLogs (siteRoom sites) (siteConst sites) ⟨[], [], 0⟩ b.stmts.toList
+    f.blocks.toList.all fun b => checkLogs (siteRoom sites) (siteConst sites) (logStart p scert floor f b) b.stmts.toList
 
 private theorem checkLogs_append {room : HostCall → VReg → Nat} {known : HostCall → VReg → Option Nat} :
     ∀ (pre suf : List Stmt) (F : Facts), checkLogs room known F (pre ++ suf) = true →
@@ -857,7 +945,8 @@ private theorem fields_of_call {base : UInt64} {floor : Nat} {F : Facts} {ir : I
 
 theorem log_safe_of_spill {fcert : FrameLayoutCert} {scert : SpillProgCert} {p : Program} {ec : FuncCert}
     {hs : List FuncCert} {x : Input} (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
-    (hC : checkLogArgs (spillSites fcert ec hs x.initStackSp.toNat scert p isLog) p = true)
+    (hC : checkLogArgs (spillSites fcert ec hs x.initStackSp.toNat scert p isLog) p scert
+      (AllocBound.frameTop fcert.maxDepth) = true)
     (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
     (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
     (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
@@ -882,7 +971,8 @@ theorem log_safe_of_spill {fcert : FrameLayoutCert} {scert : SpillProgCert} {p :
   have hCell := cell_toNat
   have alloc : AllocInside p ec hs x (AllocBound.frameTop fcert.maxDepth) :=
     fun f fc d saved D dst size ss ir env hr _ => inside f fc d saved D dst size ss ir env hr
-  obtain ⟨hf, b, hb, pre, hEq, base, hOk⟩ := reach_inv alloc hr
+  obtain ⟨hf, b, hb, pre, hEq, base, hOk⟩ := reach_inv _ alloc
+    (logStart_valid walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero _) hr
   have hChk := List.all_eq_true.mp (List.all_eq_true.mp hC f hf) b hb
   rw [hEq] at hChk
   have stepOk := checkLogs_append _ _ _ hChk

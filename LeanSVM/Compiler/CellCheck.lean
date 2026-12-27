@@ -1014,7 +1014,7 @@ theorem cellClean_of_check {target optProg : Program} (k : RawCellCheck target) 
         intro f fc d saved D dst args rest st env reach
         obtain ⟨walk?, hWalk, hInit⟩ := exists_initSpill (p := k.norm) (scert := k.spill) (x := xr) k.hParams k.hEnv
           valid ptr memory
-        obtain ⟨e, found, models⟩ := reach_site_env (want := ReplySites.want) walk? hWalk k.hLayout k.hFrames lo hi
+        obtain ⟨e, found, models, boxes⟩ := reach_site_env_boxes (want := ReplySites.want) walk? hWalk k.hLayout k.hFrames lo hi
           (spEq ▸ k.hSpill) rfl hInit (fun _ => zero) reach rfl
         have checked : ReplySites.checked k.frame (noSpill k.norm.entry) (k.norm.helpers.toList.map noSpill)
             xr.initStackSp.toNat k.spill k.norm = true := by rw [spEq]; exact host.2.2.1
@@ -1023,6 +1023,7 @@ theorem cellClean_of_check {target optProg : Program} (k : RawCellCheck target) 
             have low := h.2.1
             have high := h.2.2
             exact ⟨Nat.le_trans (by decide) low, Nat.lt_of_lt_of_le high (by decide)⟩)
+          (fun r n z eq i hi h => (boxes r n z eq i hi).2 h.2)
           (List.all_eq_true.mp checked _ found)
         exact bytesVisible_idx read)
       (by
@@ -1031,7 +1032,8 @@ theorem cellClean_of_check {target optProg : Program} (k : RawCellCheck target) 
           valid ptr memory
         have noneActive : ∀ a, ¬ ActiveAndSaved fc st.stackPtr saved a := fun a h => empty a (inPrivate a h)
         have checked : PdaWitness.checkLogArgs (spillSites k.frame (noSpill k.norm.entry)
-            (k.norm.helpers.toList.map noSpill) xr.initStackSp.toNat k.spill k.norm PdaWitness.isLog) k.norm = true := by
+            (k.norm.helpers.toList.map noSpill) xr.initStackSp.toNat k.spill k.norm PdaWitness.isLog) k.norm k.spill
+            (AllocBound.frameTop k.frame.maxDepth) = true := by
           rw [spEq]; exact host.2.2.2
         exact PdaWitness.log_safe_of_spill (x := xr) walk? hWalk checked k.hLayout k.hFrames lo hi
           (spEq ▸ k.hSpill) rfl hInit (fun _ => zero) (checkSpillProgFrame_allocLo k.hSpill k.hAllocates)

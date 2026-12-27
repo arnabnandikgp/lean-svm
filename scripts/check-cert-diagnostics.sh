@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 lake build cert-diagnostics lean-svm Examples.CertificateCases LeanSVM.Svm.CertSyscallProg \
   LeanSVM.Compiler.MeaningTcb LeanSVM.Svm.ElfStepBridge Tests.ReturnWindow Tests.ReplayBatch \
-  LeanSVM.Verify.CheckedTransfer Tests.FourSeedTable Tests.ReplyCheck Tests.ReplySites Tests.EventFields Tests.LogData Tests.OutputStatement Tests.ForwardPieces
+  LeanSVM.Verify.CheckedTransfer Tests.FourSeedTable Tests.ReplyCheck Tests.ReplySites Tests.EventFields Tests.HelperBlocks Tests.LogData Tests.OutputStatement Tests.ForwardPieces
 out=$(mktemp -d .lake/build/diagnostics.XXXXXX)
 echo "Diagnostic evidence in $out"
 bin=.lake/build/bin

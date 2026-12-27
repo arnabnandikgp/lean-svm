@@ -8367,7 +8367,7 @@ private theorem mem_sitesOfStmts {step want dst sym args rest} (hWant : want sym
 
 /-- All registers at a reached site are modeled together, including the
 pointer and length of a return buffer. -/
-theorem reach_site_env {fcert scert p ec hs} {x : Input} {want : String → Bool}
+theorem reach_site_env_boxes {fcert scert p ec hs} {x : Input} {want : String → Bool}
     (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
     (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
     (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
@@ -8381,8 +8381,11 @@ theorem reach_site_env {fcert scert p ec hs} {x : Input} {want : String → Bool
     (hr : ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: ss)) ir env)
     (hWant : want sym = true) :
     ∃ e, ((dst, sym, args), e) ∈ spillSites fcert ec hs x.initStackSp.toNat scert p want ∧
-      SpillEnvModels (ir.stackPtr.toNat : Int) scert.frameLo e ir walk? false := by
-  obtain ⟨u, sfc, _, _, hu, hFu, _, _, hHas, _, _, env', w, clean, _, hMod, _, _, _, b, hb, pre, start, hAt, hStart,
+      SpillEnvModels (ir.stackPtr.toNat : Int) scert.frameLo e ir walk? false ∧
+      ∀ r n z, e.get r = .callerBox true n z → ∀ i < n, ¬ D (ir.vregs r + UInt64.ofNat i) ∧
+        ¬ (stackCell.toNat ≤ (ir.vregs r + UInt64.ofNat i).toNat ∧
+          (ir.vregs r + UInt64.ofNat i).toNat < stackCell.toNat + 8) := by
+  obtain ⟨u, sfc, _, depth, hu, hFu, _, _, hHas, _, _, env', w, clean, _, hMod, _, boxes, _, b, hb, pre, start, hAt, hStart,
       hPre⟩ :=
     reach_spill_models_with walk? hWalk hLay hCert hSpLo hSpHi hProg
       (calAncDisjoint_frame scert hLay hCert hSpLo hSpHi)
@@ -8413,12 +8416,83 @@ theorem reach_site_env {fcert scert p ec hs} {x : Input} {want : String → Bool
     rw [hAt]
     exact mem_sitesOfStmts hWant (run := runSpillStmtsWith (frameOps fcert ec hs scert p) scert u _ _ f.stackAllocBytes)
       (fun _ => rfl) (fun _ _ _ => rfl) hPre
-  refine ⟨env', found, ?_⟩
-  cases walk? with
-  | none => exact hMod
-  | some ws =>
-    obtain ⟨_, _, extra, k, _, bound, hRegs⟩ := hMod
-    exact ⟨rfl, by simp, extra, k, trivial, bound, hRegs⟩
+  have modeled : SpillEnvModels (ir.stackPtr.toNat : Int) scert.frameLo env' ir walk? false := by
+    cases walk? with
+    | none => exact hMod
+    | some ws =>
+      obtain ⟨_, _, extra, k, _, bound, hRegs⟩ := hMod
+      exact ⟨rfl, by simp, extra, k, trivial, bound, hRegs⟩
+  refine ⟨env', found, modeled, ?_⟩
+  intro r n z eq i hi
+  have clean := boxes.1 r
+  rw [eq] at clean
+  refine ⟨clean.2 rfl i hi, ?_⟩
+  refine with_envModels_reg_val modeled r fun _ reg => ?_
+  rw [eq] at reg
+  have mem := callerBox_models_of_opt reg
+  obtain ⟨_, room, side, _⟩ := mem
+  have high : ir.stackPtr.toNat ≤ STACK_MEM_HI.toNat := by
+    rw [reach_stackPtr hr.toReach, UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_ofNat']
+    have word : (4096 : UInt64).toNat = 4096 := rfl
+    rw [word]
+    exact Nat.le_trans (Nat.mod_le ..) (Nat.le_trans (Nat.add_le_add_left (Nat.le_trans
+      (Nat.mod_le ..) (Nat.mul_le_mul_left _ (Nat.le_trans (Nat.mod_le ..) depth))) _) hSpHi)
+  have top : STACK_MEM_HI.toNat = 0x20003FFF8 := by decide
+  have cell : stackCell.toNat = 0x20003FFF8 := by decide
+  rw [u64_add_ofNat_toNat_noWrap (by omega)]
+  omega
+
+/-- All registers at a reached site are modeled together, including the
+pointer and length of a return buffer. -/
+theorem reach_site_env {fcert scert p ec hs} {x : Input} {want : String → Bool}
+    (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hProg : checkSpillProgFrame fcert ec hs x.initStackSp.toNat scert p = true)
+    (hPrivEq : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hInit : SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
+    (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
+    {f fc d saved D dst sym args ss ir env}
+    (hr : ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: ss)) ir env)
+    (hWant : want sym = true) :
+    ∃ e, ((dst, sym, args), e) ∈ spillSites fcert ec hs x.initStackSp.toNat scert p want ∧
+      SpillEnvModels (ir.stackPtr.toNat : Int) scert.frameLo e ir walk? false := by
+  obtain ⟨e, mem, facts, _⟩ := reach_site_env_boxes walk? hWalk hLay hCert hSpLo hSpHi hProg
+    hPrivEq hInit hZero hr hWant
+  exact ⟨e, mem, facts⟩
+
+/-- At a helper block entry, the environment named by the checked summary
+describes the current registers. Reject an ambiguous entry label. -/
+theorem reach_helper_block_env {fcert scert p ec hs} {x : Input}
+    (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hProg : checkSpillProgFrame fcert ec hs x.initStackSp.toNat scert p = true)
+    (hPrivEq : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hInit : SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
+    (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
+    {f fc d saved D bid ir env}
+    (hr : ReachD p ec hs x f fc d saved D (.block bid) ir env)
+    (other : f.labelPrefix ≠ p.entry.labelPrefix) :
+    ∃ sfc e, lookupKey scert.helpers f.labelPrefix = some sfc ∧
+      lookupKey sfc.blocks bid = some e ∧
+      SpillEnvModels (ir.stackPtr.toNat : Int) scert.frameLo e ir walk? false := by
+  obtain ⟨u, sfc, _, _, _, fu, _, _, cases_, _, _, e, found, models, _⟩ :=
+    reach_spill_models_with walk? hWalk hLay hCert hSpLo hSpHi hProg
+      (calAncDisjoint_frame scert hLay hCert hSpLo hSpHi)
+      (boxOpsValid_frame scert hLay hCert hSpLo hSpHi hPrivEq) hInit hZero hr
+  rcases cases_ with ⟨rfl, _⟩ | ⟨_, _, _, lookup⟩
+  · exact False.elim (other (congrArg Func.labelPrefix (Option.some.inj fu).symm))
+  · refine ⟨sfc, e, lookup, found, ?_⟩
+    cases walk? with
+    | none => exact models
+    | some ws =>
+      obtain ⟨_, _, extra, k, _, bound, regs⟩ := models
+      exact ⟨rfl, by simp, extra, k, trivial, bound, regs⟩
 
 /-- At a host call that is reached, a register with room at its site points into the input, with that room. -/
 theorem reach_site_facts {fcert scert p ec hs} {x : Input} {want : String → Bool}
