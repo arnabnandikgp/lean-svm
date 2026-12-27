@@ -50,6 +50,9 @@ private theorem keep_log64 (a b c d e : UInt64) : Keeps (sysLog64 a b c d e) := 
 private theorem keep_logUnits : Keeps (sysLogComputeUnits) := by
   keeps_base sysLogComputeUnits
 
+private theorem keep_logData (p n : UInt64) : Keeps (sysLogData p n) := by
+  keeps_base sysLogData
+
 private theorem keep_memcpy (a b c : UInt64) : Keeps (sysMemcpy a b c) := by
   keeps_base sysMemcpy
 
@@ -177,6 +180,7 @@ theorem call_baseline {sym : String} {a : CpiClear.Args} {mem mem' : UInt64 → 
   · exact unit _ (keep_log _)
   · exact unit _ (keep_log64 _ _ _ _ _)
   · exact unit _ keep_logUnits
+  · exact unit _ (keep_logData _ _)
   · exact unit _ (keep_memcpy _ _ _)
   · exact unit _ (keep_memset _ _ _)
   · exact unit _ (keep_memcmp _ _ _ _)

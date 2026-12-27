@@ -23,7 +23,7 @@ open LeanSVM.Compiler.EntrypointSemantics LeanSVM.Compiler.ProgramRefinement
 /-- Exact list of host syscalls supported by `CompileProofs.solanaSyscallSem`. -/
 def supportedHostSyscalls : List String :=
   [ "sol_log_", "sol_log_64_", "sol_log_compute_units_"
-  , "sol_memcpy_", "sol_memset_", "sol_memcmp_"
+  , "sol_log_data", "sol_memcpy_", "sol_memset_", "sol_memcmp_"
   , "sol_sha256", "sol_keccak256", "sol_blake3", "sol_secp256k1_recover"
   , "sol_get_clock_sysvar", "sol_get_rent_sysvar"
   , "sol_set_return_data", "sol_get_return_data"

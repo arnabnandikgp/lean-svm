@@ -2,7 +2,8 @@
   LeanSVM.Compiler.AllocHostSafe (`lean-svm#173`): the host-safety check of a program with `alloc`: the log, clock
   and rent calls, program addresses, return data, comparisons and invocations. The spill check follows clock and rent writes,
   `PdaWitness.checkPdaArgs` follows program-address arguments and `checkReturnSites` bounds the payload.
-  `ReplySites.checked` handles return-data reads and comparison arguments.
+  `ReplySites.checked` handles return-data reads, comparisons and copies.
+  `PdaWitness.checkLogArgs` checks binary log descriptors and their field bytes.
 -/
 import LeanSVM.Compiler.ReplySites
 import LeanSVM.Compiler.PdaWitness
@@ -21,9 +22,10 @@ def pdaSyscalls : List String := ["sol_create_program_address", "sol_try_find_pr
 /-- Allow the covered calls with `alloc`. Invocations, return-data reads
 and comparisons still require an empty read-only data section. -/
 def checkAllocSyscalls (p : Program) : Bool :=
-  p.allocates && hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data", "sol_get_return_data", "sol_memcmp_", "sol_invoke_signed_c"]) p &&
+  p.allocates && hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data", "sol_get_return_data", "sol_memcmp_", "sol_memcpy_", "sol_log_data", "sol_invoke_signed_c"]) p &&
     (p.rodata.size == 0 || (!programUsesSyscall p "sol_invoke_signed_c" &&
-      !programUsesSyscall p "sol_get_return_data" && !programUsesSyscall p "sol_memcmp_"))
+      !programUsesSyscall p "sol_get_return_data" && !programUsesSyscall p "sol_memcmp_" &&
+      !programUsesSyscall p "sol_memcpy_" && !programUsesSyscall p "sol_log_data"))
 
 /-- What the host-safety check asks about calls to other programs: at every reached one, the call reads the same from
 any memory that differs on private bytes only. A program without such calls has this trivially
@@ -54,7 +56,8 @@ def checkHostSafeAlloc (fcert : FrameLayoutCert) (ec : FuncCert) (hs : List Func
     (scert : SpillProgCert) (p : Program) : Bool :=
   checkAllocSyscalls p && ((hasOnlySyscallsIn staticHostSyscalls p ||
     PdaWitness.checkPdaArgs (spillSites fcert ec hs initStackSp scert p PdaWitness.isPdaSym) p) &&
-    checkReturnSites fcert ec hs initStackSp scert p && ReplySites.checked fcert ec hs initStackSp scert p)
+    checkReturnSites fcert ec hs initStackSp scert p && (ReplySites.checked fcert ec hs initStackSp scert p &&
+      PdaWitness.checkLogArgs (spillSites fcert ec hs initStackSp scert p PdaWitness.isLog) p))
 
 theorem syscallRodataOk_of_checkAllocSyscalls {fcert : FrameLayoutCert} {scert : SpillProgCert} {p : Program}
     {ec : FuncCert} {hs : List FuncCert} {initStackSp : Int} {x : Input}
@@ -66,6 +69,15 @@ theorem syscallRodataOk_of_checkAllocSyscalls {fcert : FrameLayoutCert} {scert :
   · exact Or.inr (Or.inl empty)
   refine Or.inr (Or.inr ⟨checkSpillProgFrame_allocLo hProg allocates, fun _ _ sym _ _ _ _ hr => ?_⟩)
   have mem := syscall_sym_mem_of_hasOnlySyscallsIn only hr
+  obtain ⟨⟨calls, noCopy⟩, noLog⟩ := calls
+  have copy : sym ≠ "sol_memcpy_" := fun eq => by
+    subst sym
+    rw [programUsesSyscall_of_reach hr] at noCopy
+    cases noCopy
+  have logData : sym ≠ "sol_log_data" := fun eq => by
+    subst sym
+    rw [programUsesSyscall_of_reach hr] at noLog
+    cases noLog
   have get : sym ≠ "sol_get_return_data" := by
     intro eq
     subst eq
@@ -85,7 +97,7 @@ theorem syscallRodataOk_of_checkAllocSyscalls {fcert : FrameLayoutCert} {scert :
     rw [programUsesSyscall_of_reach hr] at this
     cases this
   simp only [staticHostSyscalls, pdaSyscalls, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil,
-    or_false, other, get, cmp] at mem ⊢
+    or_false, other, get, cmp, copy, logData] at mem ⊢
   exact mem
 
 /-- Every address read by the host is above the spill frames and below
@@ -157,13 +169,13 @@ theorem hostSafe_of_checkHostSafeAlloc {fcert : FrameLayoutCert} {scert : SpillP
     obtain ⟨e, found, models⟩ := reach_site_env walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero hr wanted
     obtain ⟨_, below, _⟩ := reach_alloc_inside walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero some
     refine ReplySites.site_safe models (fun a h => .inl (below a (hPrivEq ▸ hD a h))) hActive (fun a h => ?_)
-      (List.all_eq_true.mp hAlloc.2.2 _ found)
+      (List.all_eq_true.mp hAlloc.2.2.1 _ found)
     have bounds := frameSpillPrivate_subset_backendPrivate (checkFrameLayout_max hLay).2 hCert hSpLo hSpHi
       (p := p) (hPrivEq ▸ hD a h)
     exact ⟨bounds.1, Nat.lt_of_lt_of_le bounds.2 (by decide)⟩
   simp only [staticHostSyscalls, pdaSyscalls, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil,
     or_false] at allowed
-  rcases allowed with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases allowed with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · trivial
   · trivial
   · exact fun _ _ _ => apart 40 rfl
@@ -177,6 +189,9 @@ theorem hostSafe_of_checkHostSafeAlloc {fcert : FrameLayoutCert} {scert : SpillP
     exact return_visible (fun a h => .inl (below a (hPrivEq ▸ hD a h))) low high
   · exact reply rfl
   · exact reply rfl
+  · exact reply rfl
+  · exact PdaWitness.log_safe_of_spill walk? hWalk hAlloc.2.2.2 hLay hCert hSpLo hSpHi hProg hPrivEq hInit
+      hZero some hr rfl hActive hD (fun _ h => Or.inl h) agree
   · exact invoke f fc d saved dst args ss D ir env hr machMem (fun a no => agree a fun h => no (hD a h)) handler
 
 end LeanSVM.Compiler.HostSafeCert

@@ -35,6 +35,15 @@ def binaryEvent (input : Ptr) : SolanaM Unit := do
   storeU64 buf 8 3
   sysLogData buf 1
 
+/-- Copy a fixed payload before writing its single binary-log descriptor. -/
+def copyEvent (input : Ptr) : SolanaM Unit := do
+  let buf ← stackAlloc 48
+  let payload := buf + 16
+  memcpy payload input 32
+  storeU64 buf 0 payload
+  storeU64 buf 8 32
+  sysLogData buf 1
+
 def readReply (_input : Ptr) : SolanaM Unit := do
   let out ← stackAlloc 40
   let n ← sysGetReturnData out 8 (out + 8)

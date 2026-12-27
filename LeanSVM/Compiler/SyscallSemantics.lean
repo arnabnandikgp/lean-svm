@@ -1,4 +1,5 @@
 import LeanSVM.Runtime
+import LeanSVM.LogData
 import LeanSVM.SBPF.IsaSemantics
 
 /-!
@@ -125,6 +126,10 @@ def solanaSyscallSem : IRSyscallSem SvmMeta where
       | .err _ _  => none
     | "sol_log_compute_units_" =>
       match sysLogComputeUnits s with
+      | .ok () s' => some (0, s'.mem, s'.toMeta)
+      | .err _ _  => none
+    | "sol_log_data" =>
+      match sysLogData args.1 args.2.1 s with
       | .ok () s' => some (0, s'.mem, s'.toMeta)
       | .err _ _  => none
     | "sol_memcpy_" =>

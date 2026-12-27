@@ -1,6 +1,6 @@
 import LeanSVM.Compiler.HostSafeCert
 
-/-! The maker reply reads and comparisons are checked at each reachable call.
+/-! Return-data reads, comparisons and copies are checked at each reachable call.
 Write buffers must be allocated between the frames and the stack cell. Reads
 may also use account memory or a pointer with a proven frame exclusion. -/
 set_option autoImplicit false
@@ -22,7 +22,7 @@ def readable (floor : Nat) (v : SpillVal) (n : Nat) : Bool :=
     | .noFrame f room => decide (0x200001000 + f ≥ (floor : Int) ∧ n ≤ room)
     | _ => false
 
-def want (s : String) := s == "sol_get_return_data" || s == "sol_memcmp_"
+def want (s : String) := s == "sol_get_return_data" || s == "sol_memcmp_" || s == "sol_memcpy_"
 
 def check (floor : Nat) (site : HostCall × SpillEnv) : Bool :=
   let arg (i : Nat) := (site.1.2.2[i]?.map site.2.get).getD .unknown
@@ -34,6 +34,10 @@ def check (floor : Nat) (site : HostCall × SpillEnv) : Bool :=
   | "sol_memcmp_" =>
     match arg 2 with
     | .const n => readable floor (arg 0) n.toNat && readable floor (arg 1) n.toNat && buffer floor (arg 3) 4
+    | _ => false
+  | "sol_memcpy_" =>
+    match arg 2 with
+    | .const n => readable floor (arg 1) n.toNat && buffer floor (arg 0) n.toNat
     | _ => false
   | _ => false
 
@@ -138,6 +142,23 @@ theorem compare_visible {env : SpillEnv} {ir : IRState} {dst : Option VReg} {arg
     exact ⟨readable_sound m0 outside backend a, readable_sound m1 outside backend b⟩
   · contradiction
 
+theorem copy_visible {env : SpillEnv} {ir : IRState} {dst : Option VReg} {args : Array VReg}
+    (models : SpillEnvModels (ir.stackPtr.toNat : Int) frameLo env ir walk? false)
+    (outside : ∀ a, D a → a.toNat < floor ∨ stackCell.toNat ≤ a.toNat)
+    (backend : ∀ a, D a → STACK_MEM_LO.toNat ≤ a.toNat ∧ a.toNat < ACC_MEM_LO.toNat)
+    (pass : check floor ((dst, "sol_memcpy_", args), env) = true) :
+    BytesVisible D (evalCallArgs ir args).2.1 (evalCallArgs ir args).2.2.1.toNat := by
+  obtain ⟨_, m1⟩ := arg_model models args 1
+  obtain ⟨_, m2⟩ := arg_model models args 2
+  simp only [check] at pass
+  split at pass
+  · rename_i n eq
+    rw [eq] at m2
+    have en : (evalCallArgs ir args).2.2.1 = n := by cases walk? <;> exact m2
+    rw [en]
+    exact readable_sound m1 outside backend (Bool.and_eq_true_iff.mp pass).1
+  · contradiction
+
 theorem site_safe {env : SpillEnv} {ir : IRState} {dst : Option VReg} {args : Array VReg}
     {sym : String} {priv prot : Ptr → Prop} {md : Host} {machMem : Memory}
     (models : SpillEnvModels (ir.stackPtr.toNat : Int) frameLo env ir walk? false)
@@ -179,6 +200,16 @@ theorem site_safe {env : SpillEnv} {ir : IRState} {dst : Option VReg} {args : Ar
       obtain ⟨a, b⟩ := Bool.and_eq_true_iff.mp both
       exact ⟨readable_sound m0 below backend a, readable_sound m1 below backend b,
         (write_apart m3 belowProt c (Nat.le_refl _)).2⟩
+    · contradiction
+  · split at pass
+    · rename_i n eq
+      change arg 2 = .const n at eq
+      rw [eq] at m2
+      have en : word 2 = n := by cases walk? <;> exact m2
+      rw [en]
+      intro _ _
+      obtain ⟨a, b⟩ := Bool.and_eq_true_iff.mp pass
+      exact ⟨readable_sound m1 below backend a, write_apart m0 belowProt b (Nat.le_refl _)⟩
     · contradiction
   · contradiction
 

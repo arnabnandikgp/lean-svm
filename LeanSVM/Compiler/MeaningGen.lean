@@ -678,6 +678,12 @@ private partial def read (parent : String) (path : List Nat) (env : Env) :
     let xs ← [a, b, c, d, e].mapM (word env)
     endsWith ".erased" s!"{svm}sysLog64 {" ".intercalate (xs.map (·.1))}"
       s!"{lib}node_log {argList (xs.map (·.2))}"
+  | .letBind v (.externCall "sol_log_data" [.var a, .var b])
+      (.letBind v' (.ctor 0 [.erased, .erased]) (.ret r)) => do
+    unless v' == v && r == v do fail "a log whose result is used"
+    let xs ← [a, b].mapM (word env)
+    endsWith ".erased" s!"{svm}sysLogData {" ".intercalate (xs.map (·.1))}"
+      s!"{lib}node_binaryLog {argList (xs.map (·.2))}"
   | .letBind v (.externCall "sol_set_return_data" [.var a, .var b])
       (.letBind v' (.ctor 0 [.erased, .erased]) (.ret r)) => do
     unless v' == v && r == v do fail "return data set before the end"
@@ -693,6 +699,15 @@ private partial def read (parent : String) (path : List Nat) (env : Env) :
     pure (s!"{svm}sysMemcmp {" ".intercalate (xs.map (·.1))} >>= fun _ =>\n{t}",
       (s!"refine {lib}node_unitAnswer (by decide) _root_.rfl " ++
         s!"({lib}compare_refusal _ _ _ _) ({lib}compare_call _ _ _ _) {argList (xs.map (·.2))} (fun _ => ?_)") :: q)
+  | .letBind v (.externCall "sol_memcpy_" [.var a, .var b, .var n])
+      (.letBind v' (.ctor 0 [.erased, .erased]) (.cases s ((0, [x, y], body) :: _) none)) => do
+    unless v' == v && s == v do fail "a memory copy in another shape"
+    let xs ← [a, b, n].mapM (word env)
+    let env' := (y, local' .erased) :: (x, local' .erased) :: env
+    let (t, q) ← enter parent (path ++ [0, 0, 1]) env' body
+    pure (s!"{svm}sysMemcpy {" ".intercalate (xs.map (·.1))} >>= fun _ =>\n{t}",
+      (s!"refine {lib}node_unitAnswer (by decide) _root_.rfl " ++
+        s!"({lib}copy_refusal _ _ _) ({lib}copy_call _ _ _) {argList (xs.map (·.2))} (fun _ => ?_)") :: q)
   | .letBind v (.externCall "sol_invoke_signed_c" [.var a1, .var a2, .var a3, .var a4, .var a5])
       (.letBind v' (.ctor 0 [.var r, .erased]) (.cases s ((0, [x, y], b) :: _) none)) => do
     unless v' == v && r == v && s == v do fail "a call in another shape"

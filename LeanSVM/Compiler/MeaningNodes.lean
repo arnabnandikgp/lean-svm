@@ -278,6 +278,29 @@ theorem node_log {v : MonoVar} {args : List MonoAtom} {a b c d e : UInt64}
     Option.map_some, Out.erase]
   rfl
 
+
+theorem node_binaryLog {v : MonoVar} {args : List MonoAtom} {p len : UInt64}
+    (ha : atoms l args = some [.scalar p, .scalar len]) :
+    denote m ro call (.letBind v (.externCall "sol_log_data" args)
+        (.letBind v (.ctor 0 [.erased, .erased]) (.ret v))) l J mc
+      = liftStep (fun _ : Unit => .erased) (sysLogData p len) mc := by
+  have h : evalAtoms ⟨look l, []⟩ args = atoms l args := atoms_eq (e := ⟨look l, []⟩) (l := l) rfl args
+  have hx : externOk "sol_log_data" = true := by decide
+  have hr : denoteRhsR m ro call l (.externCall "sol_log_data" args) mc
+      = some (.done (.scalar 0) ⟨(sysLogData p len (SvmState.ofMemMeta mc.mem mc.host) |> fun
+          | .ok _ s => s.mem
+          | .err _ s => s.mem),
+          (sysLogData p len (SvmState.ofMemMeta mc.mem mc.host) |> fun
+          | .ok _ s => s.toMeta
+          | .err _ s => s.toMeta)⟩) := by
+    simp only [denoteRhsR, hx, Bool.true_eq_false, ite_false, evalRhs, h, ha,
+      refusal_other (show refusalSyms.contains "sol_log_data" = false by decide)]
+    rfl
+  have hk : ∀ z : MonoVal, ∀ u : Vars, look ((v, z) :: u) v = some z := fun z u => by simp [look]
+  simp only [denote, denoteR, R.out, R.bind, hr, rhsR_ctor, R.ofM, atoms, atom, hk, liftStep,
+    Option.map_some, Out.erase]
+  rfl
+
 /-- `sol_set_return_data` as the last statement: the syscall the source refuses is one the machine
     traps on. -/
 theorem node_returnData {v : MonoVar} {args : List MonoAtom} {p len : UInt64}
@@ -420,6 +443,20 @@ theorem compare_call (a b n r : UInt64) (mc : MonoMach) :
       | .err _ _ => none := by
   simp only [CompileProofs.solanaSyscallSem]
   cases sysMemcmp a b n r (SvmState.ofMemMeta mc.mem mc.host) <;> rfl
+
+theorem copy_refusal (a b n : UInt64) (mc : MonoMach) :
+    refusal "sol_memcpy_" [.scalar a, .scalar b, .scalar n] mc
+      = match sysMemcpy a b n (SvmState.ofMemMeta mc.mem mc.host) with
+      | .err e s => some (e, ⟨s.mem, s.toMeta⟩)
+      | .ok _ _ => none := rfl
+
+theorem copy_call (a b n : UInt64) (mc : MonoMach) :
+    LeanSVM.Compiler.CompileProofs.solanaSyscallSem.call "sol_memcpy_" (a, b, n, 0, 0) mc.mem mc.host
+      = match sysMemcpy a b n (SvmState.ofMemMeta mc.mem mc.host) with
+      | .ok _ s => some (0, s.mem, s.toMeta)
+      | .err _ _ => none := by
+  simp only [CompileProofs.solanaSyscallSem]
+  cases sysMemcpy a b n (SvmState.ofMemMeta mc.mem mc.host) <;> rfl
 
 /-- `node_answer` for a syscall that writes a sysvar to an address. -/
 theorem node_sysvar {sym : String} {act : UInt64 → SolanaM UInt64} (hx : externOk sym = true)
