@@ -117,11 +117,32 @@ private def certInput (c : FullCursorReplayCertificate) (s : SvmState) : Input :
     rodataBase := certRodataBase c
     hostState := s.toMeta }
 
-theorem certifiedElf_of_certificate (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
+/-- On success the same machine run must also return the source's exact
+bytes, producer and ordered host log. This concerns the modeled host. -/
+def CertifiedOutputs (so : ByteArray) (entry : Ptr → SolanaM Unit) : Prop :=
+  ∀ c metas signers data progId cpi linked returns post,
+    SolanaFacts progId cpi linked returns c metas signers data →
+    entry ACC_MEM_LO (instrStart c metas signers data progId cpi linked returns) = .ok () post →
+    ∃ z, RawMachineHalts (elfText so) (elfRodata so)
+        (elfInput so (instrStart c metas signers data progId cpi linked returns)) z ∧
+      z.retCode = 0 ∧ AccMemEq (machineSvmState z) post ∧ z.finalHost.cpiCalls = post.cpiCalls ∧
+      z.finalHost.returnData = post.returnData ∧
+      z.finalHost.returnDataProgramId = post.returnDataProgramId ∧ z.finalHost.logs = post.logs
+
+private theorem start_of_noRodata (base : UInt64) (ro : ByteArray)
+    (empty : ro.data.size = 0) (s : SvmState) : elfStart base ro s = s := by
+  rw [show ro = ByteArray.empty from ByteArray.ext (Array.eq_empty_of_size_eq_zero empty)]
+  have mem : overlayRodata base ByteArray.empty s.mem = s.mem := funext fun addr => by
+    simp [overlayRodata]
+    omega
+  simp only [elfStart, mem]
+
+private theorem certifiedElf_of_certificate_pair (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
     (hAsm : c.checkAsmBridge = true) (hExt : checkExternNodes c.lowerReplay.ctx = true)
     (tcb : NamedFrontendTcb c entry)
     (independent : StartIndependent (certRodataBase c) c.optReplay.optProg.rodata entry) :
-    CertifiedElf c.elfBytes entry := by
+    CertifiedElf c.elfBytes entry ∧
+      (c.optReplay.optProg.rodata.data.size = 0 → CertifiedOutputs c.elfBytes entry) := by
   simp only [FullCursorReplayCertificate.checkAsmBridge, Bool.and_eq_true, decide_eq_true_eq] at hAsm
   have roBound : (certRodataBase c).toNat + c.optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat := hAsm.2
   have run : ∀ c₀ metas signers data progId cpi linked returns,
@@ -131,7 +152,7 @@ theorem certifiedElf_of_certificate (c : FullCursorReplayCertificate) (entry : P
       let x := certInput c (instrStart c₀ metas signers data progId cpi linked returns)
       RuntimeInputContract x s ∧ (SolanaM.runEntry (entry ACC_MEM_LO) s = (rc, post) →
         (∃ z, RawMachineHalts c.elfReplay.textChunk.bytes c.optReplay.optProg.rodata x z ∧ z.retCode = rc ∧
-          AccMemEq (machineSvmState z) post ∧ z.finalHost.cpiCalls = post.cpiCalls) ∨
+          AccMemEq (machineSvmState z) post ∧ observeHost z.finalHost = observeHost post.toMeta) ∨
         (rc ≠ 0 ∧ ∀ z, ¬ RawMachineHalts c.elfReplay.textChunk.bytes c.optReplay.optProg.rodata x z)) := by
     intro c₀ metas signers data progId cpi linked returns solana rc post s x
     have above : AccMemEq s (serializeTx c₀ metas signers data progId) := fun addr high =>
@@ -190,7 +211,7 @@ theorem certifiedElf_of_certificate (c : FullCursorReplayCertificate) (entry : P
       have halts' : MachineHalts c.machineReplay.whole c.optReplay.optProg.rodata x z := by
         obtain ⟨s0, sN, hIn, hRun, hOut⟩ := halts
         exact ⟨s0, sN, hIn, hRun, hOut⟩
-      exact .inl ⟨z, (assembled z).mp halts', code, mem, congrArg (fun h => h.cpiCalls) host⟩
+      exact .inl ⟨z, (assembled z).mp halts', code, mem, host⟩
     · refine .inr ⟨nonzero, fun z raw => ?_⟩
       have halts := (assembled z).mpr raw
       refine noMachineHalts_of_sourceRefuses c ha clean start contract'.stackZero hExt refused z ?_
@@ -246,6 +267,16 @@ theorem certifiedElf_of_certificate (c : FullCursorReplayCertificate) (entry : P
       omega
     rw [same, loads.text]
     exact ⟨rawMachineHalts_rodata mirrorCert, rawMachineHalts_rodata mirrorElf⟩
+  refine ⟨?_, ?_⟩
+  rotate_left
+  · intro hNoRo c₀ metas signers data progId cpi linked returns post solana source
+    rcases (run _ _ _ _ _ _ _ _ solana 0 post).2 (by
+      unfold SolanaM.runEntry
+      rw [start_of_noRodata _ _ hNoRo, source]) with ⟨z, halts, rc, mem, host⟩ | ⟨nonzero, _⟩
+    · exact ⟨z, (sameRuns _ _ _ _ _ _ _ _ _).mpr halts, rc, mem,
+        congrArg (fun h => h.cpiCalls) host, congrArg (fun h => h.returnData) host,
+        congrArg (fun h => h.returnDataProgramId) host, congrArg (fun h => h.logs) host⟩
+    · exact absurd rfl nonzero
   refine ⟨(congrArg (verifyCertifiedElfBytes c.elfBytes · (elfRodata c.elfBytes)) loads.text).trans loads.accepted,
     ?_, ?_⟩
   · intro c₀ metas signers data progId cpi linked returns post solana source
@@ -261,7 +292,8 @@ theorem certifiedElf_of_certificate (c : FullCursorReplayCertificate) (entry : P
       rcases (run _ _ _ _ _ _ _ _ solana 0 p).2 (by
         unfold SolanaM.runEntry
         rw [there]) with ⟨z, halts, rc, mem, calls⟩ | ⟨nonzero, _⟩
-      · exact ⟨z, (sameRuns _ _ _ _ _ _ _ _ _).mpr halts, rc, mem.trans same.1.symm, calls.trans same.2.symm⟩
+      · exact ⟨z, (sameRuns _ _ _ _ _ _ _ _ _).mpr halts, rc, mem.trans same.1.symm,
+          (congrArg (fun h => h.cpiCalls) calls).trans same.2.symm⟩
       · exact absurd rfl nonzero
   · intro c₀ metas signers data progId cpi linked returns code post z solana source elfHalts
     have halts := (sameRuns _ _ _ _ _ _ _ _ _).mp elfHalts
@@ -282,25 +314,33 @@ theorem certifiedElf_of_certificate (c : FullCursorReplayCertificate) (entry : P
         exact nonzero
       · exact (none z halts).elim
 
-/-- What `certify --kernel-proof` states for a program without `.rodata`. -/
-theorem certifiedElf_of_noRodata (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
+theorem certifiedElf_of_certificate (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
     (hAsm : c.checkAsmBridge = true) (hExt : checkExternNodes c.lowerReplay.ctx = true)
-    (hNoRo : c.optReplay.optProg.rodata.data.size = 0) (tcb : NamedFrontendTcb c entry) :
-    CertifiedElf c.elfBytes entry := by
-  refine certifiedElf_of_certificate c entry hAsm hExt tcb ?_
-  have empty : c.optReplay.optProg.rodata = ByteArray.empty := ByteArray.ext (Array.eq_empty_of_size_eq_zero hNoRo)
-  have base : certRodataBase c = 0 := by
-    unfold certRodataBase
-    rw [empty]
-    rfl
+    (tcb : NamedFrontendTcb c entry)
+    (independent : StartIndependent (certRodataBase c) c.optReplay.optProg.rodata entry) :
+    CertifiedElf c.elfBytes entry :=
+  (certifiedElf_of_certificate_pair c entry hAsm hExt tcb independent).1
+
+private theorem independent_of_noRodata (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
+    (hNoRo : c.optReplay.optProg.rodata.data.size = 0) :
+    StartIndependent (certRodataBase c) c.optReplay.optProg.rodata entry := by
   intro c₀ metas signers data progId cpi linked returns _
-  have same : ∀ s : SvmState, elfStart 0 ByteArray.empty s = s := fun s => by
-    have mem : overlayRodata 0 ByteArray.empty s.mem = s.mem := funext fun addr => by simp [overlayRodata]
-    simp only [elfStart, mem]
-  rw [base, empty, same]
+  rw [start_of_noRodata _ _ hNoRo]
   cases entry ACC_MEM_LO (instrStart c₀ metas signers data progId cpi linked returns) with
   | ok u post => exact ⟨fun _ _ => rfl, rfl⟩
   | err e post => trivial
+
+theorem certifiedElf_of_noRodata (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
+    (hAsm : c.checkAsmBridge = true) (hExt : checkExternNodes c.lowerReplay.ctx = true)
+    (hNoRo : c.optReplay.optProg.rodata.data.size = 0) (tcb : NamedFrontendTcb c entry) :
+    CertifiedElf c.elfBytes entry :=
+  certifiedElf_of_certificate c entry hAsm hExt tcb (independent_of_noRodata c entry hNoRo)
+
+theorem certifiedOutputs_of_noRodata (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
+    (hAsm : c.checkAsmBridge = true) (hExt : checkExternNodes c.lowerReplay.ctx = true)
+    (hNoRo : c.optReplay.optProg.rodata.data.size = 0) (tcb : NamedFrontendTcb c entry) :
+    CertifiedOutputs c.elfBytes entry :=
+  (certifiedElf_of_certificate_pair c entry hAsm hExt tcb (independent_of_noRodata c entry hNoRo)).2 hNoRo
 
 /-- The handler that the model starts with sees only the call. -/
 theorem defaultCpiHandler_sees_only_the_call : SeesOnlyTheCall defaultCpiHandler (fun _ _ => none) :=
@@ -310,4 +350,5 @@ end LeanSVM.Svm
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Svm.certifiedElf_of_certificate"
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Svm.certifiedElf_of_noRodata"
+#eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Svm.certifiedOutputs_of_noRodata"
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Svm.defaultCpiHandler_sees_only_the_call"

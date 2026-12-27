@@ -19,6 +19,7 @@
   `ChainRefines` via `toChainRefines_defaultCpi`.
 -/
 import LeanSVM.Compiler.LowerFactsReplay
+import LeanSVM.Compiler.ForwardPieces
 import LeanSVM.Compiler.DataLenBoundsCertify
 import LeanSVM.Compiler.ReturnDataWitness
 import LeanSVM.Compiler.Sha256Witness
@@ -881,13 +882,34 @@ private def renderMachineChecks (name spec func : String) (s : FuncCertSpec) (of
 
 /-- The optimizer replay of one function, a step at a time: the theorems about the steps, which may
     be compiled apart, and the text that joins them into `name : FunctionOptReplay`. -/
-private def renderOptChain (name raw opt trace : String) (steps : Nat) : List String × String :=
+private def renderOptChain (name raw opt trace : String) (pairs : List ForwardPieces.Step) :
+    List String × String :=
+  let steps := pairs.length
   let r := "_root_.LeanSVM.Compiler.OptimizeReplay.FunctionOptReplay"
   let step (k : Nat) := s!"({trace}[{k}]!)"
   let before (k : Nat) := if k == 0 then raw else s!"{step (k - 1)}.1.after"
-  let thms := (List.range steps).map fun k =>
-    s!"theorem {name}Step_{k} : _root_.LeanSVM.Compiler.OptimizeProofs.validateOptStepWithCert\n" ++
-    s!"    {step k}.1 {step k}.2 = true := by decide +kernel"
+  let thms := pairs.zipIdx.map fun (pair, k) =>
+    let x := step k
+    let label := s!"{name}Step_{k}"
+    let target :=
+      s!"theorem {label} : _root_.LeanSVM.Compiler.OptimizeProofs.validateOptStepWithCert\n" ++
+      s!"    {x}.1 {x}.2 = true :="
+    let count := pair.1.before.blocks.size
+    match pair.1.kind with
+    | .forwardOpt => Id.run do
+      if count < 32 then return target ++ " by decide +kernel"
+      -- Independent declarations release kernel reduction state after each batch.
+      let f := "_root_.LeanSVM.Compiler.ForwardPieces."
+      let ch := "_root_.LeanSVM.Compiler.CertChunk."
+      let groups := List.range ((count + 3) / 4)
+      let head := s!"theorem {label}Header : {f}header {x} = true := by decide +kernel\n"
+      let parts := "".intercalate (groups.map fun i =>
+        s!"theorem {label}Rows_{i} : ((({f}rows {x}).drop {4*i}).take 4).all ({f}row {x}) = true := by decide +kernel\n")
+      let tail := s!"theorem {label}End : (({f}rows {x}).drop {4*groups.length}).all ({f}row {x}) = true := by decide +kernel\n"
+      let proof := groups.foldr (fun i rest =>
+        s!"({ch}all_drop_step {4*i} 4 {label}Rows_{i}\n    {rest})") s!"{label}End"
+      return head ++ parts ++ tail ++ target ++ s!"\n  {f}checked {x} {label}Header\n    {proof}"
+    | _ => target ++ " by decide +kernel"
   let last := if steps == 0 then name else s!"{name}_{steps}"
   let join :=
     s!"def {last} : {r} :=\n" ++
@@ -921,6 +943,7 @@ def importLines (targetMod : String) (allocates : Bool) : String :=
   s!"import {targetMod}\n" ++
   "import LeanSVM.Compiler.StrictElfDischargeCursor\n" ++
   "import LeanSVM.Compiler.CertChunk\n" ++
+  "import LeanSVM.Compiler.ForwardPieces\n" ++
   "import LeanSVM.Compiler.MachineReplayFast\n" ++
   "import LeanSVM.Compiler.DataLenBoundsCertify\n" ++
   "import LeanSVM.SBPF.UniqueLabels\n" ++
@@ -1025,10 +1048,10 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
   let rc := "_root_.LeanSVM.Compiler.LowerRegFacts."
   let nc := "_root_.LeanSVM.Compiler.LowerNarrowMask."
   let entryOpt := renderOptChain "optEntry" "rawProg.entry" "optProg.entry" "optCert.entryTrace"
-    res.optCert.entryTrace.length
+    res.optCert.entryTrace
   let helperOpt := (List.range res.optCert.helperTraces.length).map fun i =>
     renderOptChain s!"optHelper_{i}" s!"rawProg.helpers[{i}]!" s!"optCert.optHelpers[{i}]!"
-      s!"(optCert.helperTraces[{i}]!)" ((res.optCert.helperTraces[i]?.map List.length).getD 0)
+      s!"(optCert.helperTraces[{i}]!)" (res.optCert.helperTraces[i]?.getD [])
   let optThms := entryOpt.1 ++ helperOpt.flatMap (·.1)
   let helperSpecDefs := (List.range helperSpecs.length).map fun i =>
     s!"def helperCertSpec_{i} : _root_.LeanSVM.Compiler.MachineReplayFast.FuncCertSpec " ++
