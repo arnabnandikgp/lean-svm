@@ -373,7 +373,8 @@ theorem witness_pair_alternative :
 
 /-- Supported syscall boundary: symbol, runtime arity, and whether it returns a scalar. -/
 def syscallModel? (fn : Name) : Option (String × Nat × Bool) :=
-  if fn == `LeanSVM.sysLog64 then some ("sol_log_64_", 5, false)
+  if fn == `LeanSVM.sysLogData then some ("sol_log_data", 2, false)
+  else if fn == `LeanSVM.sysLog64 then some ("sol_log_64_", 5, false)
   else if fn == `LeanSVM.sysLogComputeUnits then some ("sol_log_compute_units_", 0, false)
   else if fn == `LeanSVM.sysMemcpy then some ("sol_memcpy_", 3, false)
   else if fn == `LeanSVM.sysMemset then some ("sol_memset_", 3, false)
