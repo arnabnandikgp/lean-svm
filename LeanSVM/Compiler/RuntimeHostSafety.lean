@@ -321,6 +321,18 @@ theorem log_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem mac
   cases hCall
   rw [readLogString_agree hAgree hVis]
   exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+/-- Agreement covers every ordered field, including the bytes reached
+through its descriptor. The host only appends to its output log. -/
+theorem binaryLog_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
+    (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem)
+    (same : LogData.fields (SvmState.ofMemMeta irMem md) a.1 a.2.1.toNat =
+      LogData.fields (SvmState.ofMemMeta machMem md) a.1 a.2.1.toNat) :
+    SpillFrame S F (fun m => solanaSyscallSem.call "sol_log_data" a m md) irMem machMem rv mem' env' :=
+  sfOf fun hCall => by
+    simp only [solanaSyscallSem, sysLogData, ← same] at hCall ⊢
+    cases hCall
+    exact ⟨machMem, rfl, hAgree, fun _ _ => rfl⟩
+
 theorem logCu_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem machMem : Memory)
     (rv : UInt64) (mem' : Memory) (env' : Host) (hAgree : MemAgreeOutside S irMem machMem) :
     SpillFrame S F (fun m => solanaSyscallSem.call "sol_log_compute_units_" a m md)
@@ -336,7 +348,7 @@ private theorem memcpy_loop_meta (dst src len : UInt64) (n : Nat) (st : SvmState
   | succ k ih =>
     unfold sysMemcpy.loop
     exact ih _
-private theorem bytesVisible_idx {S : Ptr → Prop} {src : UInt64} {len : Nat}
+theorem bytesVisible_idx {S : Ptr → Prop} {src : UInt64} {len : Nat}
     (hVis : BytesVisible S src len) : ∀ idx < len, ¬ S (src + UInt64.ofNat idx) := by
   intro idx hi
   induction len generalizing src idx with
@@ -820,7 +832,7 @@ private abbrev HashArgsSafe (vis prot : Ptr → Prop) (a : Args) (env : Host) (i
   ShaValid a.1 a.2.1 a.2.2.1 → SlicesVisible vis (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat ∧
     a.2.2.1.toNat + 32 ≤ 2 ^ 64 ∧ BufferSeparated a.2.2.1 32 prot
 /-- Argument-level privacy (`vis`, `priv`) and active-spill separation (`prot`) contract covering all
-    17 `supportedHostSyscalls`. Output buffers only need separation from `prot` (active/saved spills),
+    18 `supportedHostSyscalls`. Output buffers only need separation from `prot` (active/saved spills),
     permitting syscalls to overwrite and clear inactive dirty bytes in `vis \ prot`. -/
 def SyscallArgsSafe (vis prot priv : Ptr → Prop) (sym : String) (a : Args) (env : Host)
     (irMem machMem : Memory) : Prop :=
@@ -861,6 +873,9 @@ def SyscallArgsSafe (vis prot priv : Ptr → Prop) (sym : String) (a : Args) (en
       ¬ prot a.2.2.2.2
   | "sol_invoke_signed_c" => (∀ addr, ¬ priv addr) ∨ (Rejected a irMem env ∧ Rejected a machMem env) ∨
       HostMemoryContract priv env a irMem machMem
+  | "sol_log_data" =>
+      LogData.fields (SvmState.ofMemMeta irMem env) a.1 a.2.1.toNat =
+        LogData.fields (SvmState.ofMemMeta machMem env) a.1 a.2.1.toNat
   | _ => False
 /-- Syscall-argument safety predicate over `ReachD` separating dynamic dirty bytes `D` and
     `ActiveAndSaved` spill bytes from the static privacy region `priv`. -/
@@ -1130,7 +1145,8 @@ theorem syscallArgsSafe_symm {D A priv : Ptr → Prop} {sym : String} {a : Args}
   have hAgPriv : MemAgreeOutside priv m₁ m₂ := fun x hx => hAg x fun hd => hx (hSub x hd)
   unfold SyscallArgsSafe at h ⊢
   split at h
-  case h_18 => exact h.elim
+  case h_18 => exact h.symm
+  case h_19 => exact h.elim
   all_goals try dsimp only at h ⊢
   all_goals try exact h
   case h_7 | h_8 | h_9 =>
@@ -1163,7 +1179,7 @@ theorem syscall_spillFrame_at {A D priv : Ptr → Prop} {ir : IRState} {env : Ho
       (fun m => solanaSyscallSem.call sym (evalCallArgs ir args) m env) ir.mem mem rv mem' env' := by
   by_cases hSup : sym ∈ ExecutionContract.supportedHostSyscalls
   · simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hSup
-    rcases hSup with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rcases hSup with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
         rfl | rfl | rfl | rfl | rfl | rfl | rfl
     all_goals dsimp only [SyscallArgsSafe, ProgramRefinement.stmtNextDirty,
         ProgramRefinement.stmtIsStore, Bool.false_eq_true, ↓reduceIte,
@@ -1171,6 +1187,7 @@ theorem syscall_spillFrame_at {A D priv : Ptr → Prop} {ir : IRState} {env : Ho
     · exact spillFrame_noop_clear (log_spillFrame _ _ _ _ _ _ _ _ _ hAg hs)
     · exact spillFrame_noop_clear (log64_spillFrame _ _ _ _ _ _ _ _ _ _ _ _ _ hAg)
     · exact spillFrame_noop_clear (logCu_spillFrame _ _ _ _ _ _ _ _ _ hAg)
+    · exact spillFrame_noop_clear (binaryLog_spillFrame _ _ _ _ _ _ _ _ _ hAg hs)
     · exact spillFrame_clear_of (memcpy_spillFrame _ _ _ _ _ _ _ _ _ hAg hs)
         (fun mem2 hIR hMach addr ⟨hNonOv, hWrap, hLo, hHi⟩ => by
           let a := evalCallArgs ir args
@@ -1311,7 +1328,7 @@ theorem syscall_spillFrame {A D priv : Ptr → Prop} {ir : IRState} {env : Host}
     have hs := hSafe ir.mem (fun _ _ => rfl)
     by_cases hSup : sym ∈ ExecutionContract.supportedHostSyscalls
     · simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hSup
-      rcases hSup with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+      rcases hSup with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
           rfl | rfl | rfl | rfl | rfl | rfl | rfl
       all_goals dsimp only [SyscallArgsSafe, ProgramRefinement.syscallCleared] at hs ⊢
       all_goals try exact False.elim
@@ -1631,7 +1648,7 @@ private theorem wordVisible_of_bytesVisible {R : Ptr → Prop} {p : Ptr}
   · exact h5
   · exact h6
   · exact h7
-/-- Every one of the 17 syscalls in `ExecutionContract.supportedHostSyscalls` is accepted by
+/-- Every one of the 18 syscalls in `ExecutionContract.supportedHostSyscalls` is accepted by
     `SyscallArgsSafe` (never falling into `_ => False`) on concrete non-trapping buffers. -/
 theorem syscallArgsSafe_all_17_supported (sym : String)
     (hMem : sym ∈ ExecutionContract.supportedHostSyscalls) (machMem : Memory)
@@ -1674,10 +1691,11 @@ theorem syscallArgsSafe_all_17_supported (sym : String)
     rw [hOut _ _ _ (by decide) (by omega), hOut _ _ _ (by decide) (by omega)]
     rfl
   simp only [ExecutionContract.supportedHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at hMem
-  rcases hMem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+  rcases hMem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
       rfl | rfl | rfl | rfl | rfl | rfl | rfl
   all_goals simp only [SyscallArgsSafe, sampleSyscallArgs]
   · exact (h0Acc 8 (by decide)).1
+  · rfl
   · exact fun _ _ => ⟨(hAcc 32 16 (by decide)).1, by decide, (h0Acc 16 (by decide)).2⟩
   · exact fun addr ⟨_, hHiP⟩ ⟨j, hj, hEq⟩ => by
       have h16 : (16 : UInt64).toNat = 16 := rfl

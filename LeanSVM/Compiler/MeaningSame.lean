@@ -2050,6 +2050,13 @@ theorem neverErr0_sysMemcmp (p q n r : UInt64) : NeverErr0 (sysMemcmp p q n r) :
   split at h <;> cases h
   decide
 
+theorem neverErr0_sysMemcpy (p q n : UInt64) : NeverErr0 (sysMemcpy p q n) := by
+  intro s e s' h
+  unfold sysMemcpy at h
+  repeat' split at h
+  all_goals cases h
+  decide
+
 theorem neverErr0_sysInvokeSignedC (ix infos n seeds k : UInt64) : NeverErr0 (sysInvokeSignedC ix infos n seeds k) := by
   intro s e s' h
   unfold sysInvokeSignedC at h
@@ -2174,6 +2181,7 @@ macro_rules
                  | with_reducible exact neverErr0_sysCreateProgramAddress _ _ _ _
                  | with_reducible exact neverErr0_sysTryFindProgramAddress _ _ _ _ _
                  | with_reducible exact neverErr0_sysMemcmp _ _ _ _
+                 | with_reducible exact neverErr0_sysMemcpy _ _ _
                  | with_reducible exact neverErr0_sysGetReturnData _ _ _
                  | with_reducible exact neverErr0_sysInvokeSignedC _ _ _ _ _
                  | exact neverErr0_total (next_total _)

@@ -1,8 +1,9 @@
 import LeanSVM.Runtime
 
-/-! Binary log fields for execution experiments. The runtime model assumes
-mapped, readable slices. The kernel certificate path rejects this intrinsic
-until a proof covers the descriptor reads and observable log trace. -/
+/-! Binary log fields in the modeled host. This definition assumes mapped,
+readable slices. For allocated programs the compiler checks descriptor and
+payload visibility separately. `CertifiedOutputs` includes the ordered log
+on success under the runtime contract. -/
 set_option autoImplicit false
 
 namespace LeanSVM.LogData

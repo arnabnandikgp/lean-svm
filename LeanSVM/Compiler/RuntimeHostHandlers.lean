@@ -99,6 +99,9 @@ theorem solanaSyscallSem_hp (sym : String) (a : Args) (m m' : Memory) (e e' : Ho
   · unfold sysLogComputeUnits at h
     cases h
     exact hp_rfl _
+  · unfold sysLogData at h
+    cases h
+    exact hp_rfl _
   · hpa sysMemcpy (exact hp_ite hp_err (fun _ _ => hp_ite (fun _ _ h' => hp_ok (hp_rfl e) h')
       (fun _ _ h' => hp_ok (memcpy_loop_hp _ _ _ _ _) h')) ‹_›)
   · hpa sysMemset (exact hp_ite hp_err (fun _ _ h' => hp_ok (hp_rfl _) h') ‹_›)

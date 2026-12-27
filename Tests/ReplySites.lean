@@ -25,4 +25,13 @@ example : check floor (compare (atOffset 184) (.noFrame 8192 166) (.const 166) (
 example : check floor (compare (atOffset 184) .unknown (.const 166) (atOffset 384)) = false := by decide
 example : check floor ((none, "sol_memcmp_", #[0, 1, 2]), { entries := [] }) = false := by decide
 
+def copy (dst src n : SpillVal) : HostCall × SpillEnv :=
+  ((none, "sol_memcpy_", #[0, 1, 2]), { entries := [(0, dst), (1, src), (2, n)] })
+
+example : check floor (copy (atOffset 360) (.noFrame 8192 32) (.const 32)) = true := by decide
+example : check floor (copy (atOffset 361) (.noFrame 8192 32) (.const 32)) = false := by decide
+example : check floor (copy (atOffset 360) (.noFrame 8192 31) (.const 32)) = false := by decide
+example : check floor (copy (atOffset 360) (.noFrame 8192 32) .unknown) = false := by decide
+example : check floor (copy (atOffset 360) .unknown (.const 32)) = false := by decide
+
 end ReplySiteTests

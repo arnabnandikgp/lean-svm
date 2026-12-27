@@ -24,7 +24,7 @@ def emittedSyscallArity? (sym : String) : Option Nat :=
   match sym with
   | "sol_log_compute_units_" => some 0
   | "sol_get_clock_sysvar" | "sol_get_rent_sysvar" => some 1
-  | "sol_log_" | "sol_set_return_data" => some 2
+  | "sol_log_" | "sol_log_data" | "sol_set_return_data" => some 2
   | "sol_memcpy_" | "sol_memset_" | "sol_sha256" | "sol_keccak256"
   | "sol_blake3" | "sol_get_return_data" => some 3
   | "sol_memcmp_" | "sol_secp256k1_recover" | "sol_create_program_address" => some 4

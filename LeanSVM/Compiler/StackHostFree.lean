@@ -30,6 +30,19 @@ theorem log64 (a b c d e : UInt64) :
 
 theorem logUnits : sysLogComputeUnits { s with stackSp := h, cpiHandler := g } = withSp h g (sysLogComputeUnits s) := rfl
 
+theorem logFields (p : Ptr) (n : Nat) :
+    LogData.fields { s with stackSp := h, cpiHandler := g } p n = LogData.fields s p n := by
+  induction n generalizing p with
+  | zero => rfl
+  | succ k ih =>
+    simp only [LogData.fields, ih, SvmState.readBytes_eq_memReadBytes]
+    rfl
+
+theorem binaryLog (p len : Ptr) :
+    sysLogData p len { s with stackSp := h, cpiHandler := g } = withSp h g (sysLogData p len s) := by
+  simp only [sysLogData, logFields]
+  rfl
+
 theorem nullSlice (p : UInt64) (n : Nat) :
     SvmState.hasNullSlice { s with stackSp := h, cpiHandler := g } p n = s.hasNullSlice p n := by
   induction n generalizing p with
@@ -363,6 +376,7 @@ theorem call_other (sym : String) (args : UInt64 × UInt64 × UInt64 × UInt64 �
   · exact of_unit (sysLog _) st sp g (log ..)
   · exact of_unit (sysLog64 _ _ _ _ _) st sp g (log64 ..)
   · exact of_unit sysLogComputeUnits st sp g (logUnits ..)
+  · exact of_unit (sysLogData _ _) st sp g (binaryLog ..)
   · exact of_unit (sysMemcpy _ _ _) st sp g (memcpy ..)
   · exact of_unit (sysMemset _ _ _) st sp g (memset ..)
   · exact of_unit (sysMemcmp _ _ _ _) st sp g (memcmp ..)

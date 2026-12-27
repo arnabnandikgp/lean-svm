@@ -589,14 +589,16 @@ private theorem number_sound {known : VReg → Option Nat} {ir : IRState} {base 
     obtain rfl := hConst r n h
     exact ⟨UInt64.ofNat_toNat.symm, by rw [UInt64.ofNat_toNat]⟩
 
-private theorem seeds_eq {base : UInt64} {floor : Nat} {F : Facts} {ir : IRState} {priv : Ptr → Prop}
+private theorem tables_eq {base : UInt64} {floor : Nat} {F : Facts} {ir : IRState} {priv : Ptr → Prop}
     {machMem : Memory} {room : VReg → Nat} {known : VReg → Option Nat} (hF : floor ≤ ACC_MEM_LO.toNat)
     (hPriv : ∀ a, priv a → Apart floor a) (hRoom : RoomHolds room ir) (hConst : ConstHolds known ir)
     (h : Ok floor base F ir) (agree : ∀ a, ¬ priv a → ir.mem a = machMem a) :
     ∀ (len d : Nat), d + 16 * len ≤ F.size → (∀ i < len, F.seedOk room known (d + 16 * i) = true) →
       decodeSignerSeedGroup ir.mem (base + UInt64.ofNat d) len =
-        decodeSignerSeedGroup machMem (base + UInt64.ofNat d) len
-  | 0, _, _, _ => rfl
+        decodeSignerSeedGroup machMem (base + UInt64.ofNat d) len ∧
+      ∀ md, LogData.fields (SvmState.ofMemMeta ir.mem md) (base + UInt64.ofNat d) len =
+        LogData.fields (SvmState.ofMemMeta machMem md) (base + UInt64.ofNat d) len
+  | 0, _, _, _ => ⟨rfl, fun _ => rfl⟩
   | len + 1, d, hb, hs => by
     have h0 := hs 0 (Nat.succ_pos _)
     rw [Nat.mul_zero, Nat.add_zero] at h0
@@ -640,10 +642,14 @@ private theorem seeds_eq {base : UInt64} {floor : Nat} {F : Facts} {ir : IRState
       have next : base + UInt64.ofNat d + 16 = base + UInt64.ofNat (d + 16) := by
         rw [UInt64.ofNat_add, ← UInt64.add_assoc]
         rfl
-      have tail := seeds_eq hF hPriv hRoom hConst h agree len (d + 16) (by omega) fun i hi => by
+      have tail := tables_eq hF hPriv hRoom hConst h agree len (d + 16) (by omega) fun i hi => by
         have := hs (i + 1) (Nat.succ_lt_succ hi)
         rwa [show d + 16 * (i + 1) = d + 16 + 16 * i by omega] at this
-      simp only [decodeSignerSeedGroup, rp, rn, mp, mn, next, tail, hNum, same]
+      constructor
+      · simp only [decodeSignerSeedGroup, rp, rn, mp, mn, next, tail.1, hNum, same]
+      · intro md
+        simp only [LogData.fields, SvmState.readBytes_eq_memReadBytes, ← memReadU64_eq_readU64,
+          SvmState.mem_ofMemMeta, rp, rn, mp, mn, next, tail.2 md, hNum, same]
     next => cases h0
 
 /-- What a call of the two needs of the run, from the facts at the call. -/
@@ -716,7 +722,7 @@ private theorem safe_of_call {base : UInt64} {floor : Nat} {F : Facts} {ir : IRS
         | some v => exact (h.regs _ v (mem_of_lookup hl)).1
       have number := number_sound (base := base) hConst bounded hnum
       rw [arg 0 _ hd, dite_eq_left hlt, ok_val h args[1], number.1, number.2]
-      exact seeds_eq hF hPriv hRoom hConst h eq len d hSeeds.1.2 hSeeds.2
+      exact (tables_eq hF hPriv hRoom hConst h eq len d hSeeds.1.2 hSeeds.2).1
     next => cases hSeeds
   simp only [isPdaSym, Bool.or_eq_true, beq_iff_eq] at hs
   rcases hs with rfl | rfl
@@ -782,6 +788,111 @@ theorem pdaArgs_safe_of_spill {fcert : FrameLayoutCert} {scert : SpillProgCert} 
     (fun r => (reach_site_facts walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero hr hSym r).2)
     hSym hActive hD agree
 
+/-- A binary log carries a table of address/size pairs. Track the descriptor
+words and all bytes they name even when a preceding copy cleared earlier facts. -/
+def isLog (sym : String) := sym == "sol_log_data"
+
+def checkFields (room : VReg → Nat) (known : VReg → Option Nat) (F : Facts) (args : Array VReg) : Bool :=
+  match args[0]?.bind (fun r => F.regs.lookup r), args[1]?.bind (fun r => (F.val r).number known) with
+  | some (.buf d), some len =>
+    decide (len ≤ 16 ∧ d + 16 * len ≤ F.size) &&
+      (List.range len).all fun i => F.seedOk room known (d + 16 * i)
+  | _, _ => false
+
+def checkLogs (room : HostCall → VReg → Nat) (known : HostCall → VReg → Option Nat) : Facts → List Stmt → Bool
+  | _, [] => true
+  | F, s :: rest =>
+    let ok := match s with
+      | .syscall dst sym args =>
+        if isLog sym then checkFields (room (dst, sym, args)) (known (dst, sym, args)) F args else true
+      | _ => true
+    ok && checkLogs room known (step F s) rest
+
+def checkLogArgs (sites : List (HostCall × SpillEnv)) (p : Program) : Bool :=
+  (p.entry :: p.helpers.toList).all fun f =>
+    f.blocks.toList.all fun b => checkLogs (siteRoom sites) (siteConst sites) ⟨[], [], 0⟩ b.stmts.toList
+
+private theorem checkLogs_append {room : HostCall → VReg → Nat} {known : HostCall → VReg → Option Nat} :
+    ∀ (pre suf : List Stmt) (F : Facts), checkLogs room known F (pre ++ suf) = true →
+      checkLogs room known (pre.foldl step F) suf = true
+  | [], _, _, h => h
+  | s :: pre, suf, F, h => by
+    simp only [List.cons_append, checkLogs, Bool.and_eq_true] at h
+    exact checkLogs_append pre suf (step F s) h.2
+
+private theorem fields_of_call {base : UInt64} {floor : Nat} {F : Facts} {ir : IRState} {priv D : Ptr → Prop}
+    {args : Array VReg} {env : Host} {machMem : Memory} {room : VReg → Nat}
+    {known : VReg → Option Nat} (hF : floor ≤ ACC_MEM_LO.toNat) (hPriv : ∀ a, priv a → Apart floor a)
+    (hRoom : RoomHolds room ir) (hConst : ConstHolds known ir)
+    (h : Ok floor base F ir) (hSeeds : checkFields room known F args = true)
+    (hD : ∀ a, D a → priv a) (agree : MemAgreeOutside D ir.mem machMem) :
+    LogData.fields (SvmState.ofMemMeta ir.mem env) (evalCallArgs ir args).1 (evalCallArgs ir args).2.1.toNat =
+      LogData.fields (SvmState.ofMemMeta machMem env) (evalCallArgs ir args).1 (evalCallArgs ir args).2.1.toNat := by
+  have eq : ∀ a, ¬ priv a → ir.mem a = machMem a := fun a n => agree a (fun d => n (hD a d))
+  have arg : ∀ (i : Nat) (v : Val), (args[i]?.bind fun r => F.regs.lookup r) = some v →
+      (if h : i < args.size then ir.vregs args[i] else 0) = v.eval ir base := by
+    intro i v hl
+    obtain ⟨r, hr, hv⟩ := Option.bind_eq_some_iff.mp hl
+    obtain ⟨hlt, rfl⟩ := Array.getElem?_eq_some_iff.mp hr
+    rw [dite_eq_left hlt]
+    exact (h.regs _ _ (mem_of_lookup hv)).2.2
+  unfold checkFields at hSeeds
+  unfold evalCallArgs
+  dsimp only
+  split at hSeeds
+  next d len hd hlen =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at hSeeds
+    obtain ⟨r, hr, hnum⟩ := Option.bind_eq_some_iff.mp hlen
+    obtain ⟨hlt, rfl⟩ := Array.getElem?_eq_some_iff.mp hr
+    have bounded : (F.val args[1]).bounded = true := by
+      unfold Facts.val
+      cases hl : F.regs.lookup args[1] with
+      | none => rfl
+      | some v => exact (h.regs _ v (mem_of_lookup hl)).1
+    have number := number_sound (base := base) hConst bounded hnum
+    rw [arg 0 _ hd, dite_eq_left hlt, ok_val h args[1], number.1, number.2]
+    exact (tables_eq hF hPriv hRoom hConst h eq len d hSeeds.1.2 hSeeds.2).2 env
+  next => cases hSeeds
+
+
+theorem log_safe_of_spill {fcert : FrameLayoutCert} {scert : SpillProgCert} {p : Program} {ec : FuncCert}
+    {hs : List FuncCert} {x : Input} (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
+    (hC : checkLogArgs (spillSites fcert ec hs x.initStackSp.toNat scert p isLog) p = true)
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hProg : checkSpillProgFrame fcert ec hs x.initStackSp.toNat scert p = true)
+    (hPrivEq : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hInit : SpillTransfer.SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
+    (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
+    (hAlloc : scert.allocLo.isSome = true)
+    {priv D D0 : Ptr → Prop} {f fc d saved dst sym args ss ir env machMem}
+    (hr : ReachD p ec hs x f fc d saved D0 (.stmts (.syscall dst sym args :: ss)) ir env)
+    (hSym : isLog sym = true)
+    (_hActive : ∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a → D a)
+    (hD : ∀ a, D a → priv a)
+    (hPriv : ∀ a, priv a → x.privateRegion a ∨ stackCell.toNat ≤ a.toNat ∧ a.toNat < ACC_MEM_LO.toNat)
+    (agree : MemAgreeOutside D ir.mem machMem) :
+    SyscallArgsSafe D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved) priv sym
+      (evalCallArgs ir args) env ir.mem machMem := by
+  obtain ⟨top, below, inside⟩ := reach_alloc_inside walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero
+    hAlloc
+  have hA := acc_toNat
+  have hCell := cell_toNat
+  have alloc : AllocInside p ec hs x (AllocBound.frameTop fcert.maxDepth) :=
+    fun f fc d saved D dst size ss ir env hr _ => inside f fc d saved D dst size ss ir env hr
+  obtain ⟨hf, b, hb, pre, hEq, base, hOk⟩ := reach_inv alloc hr
+  have hChk := List.all_eq_true.mp (List.all_eq_true.mp hC f hf) b hb
+  rw [hEq] at hChk
+  have stepOk := checkLogs_append _ _ _ hChk
+  simp only [checkLogs, Bool.and_eq_true, hSym, ite_true] at stepOk
+  obtain rfl : sym = "sol_log_data" := beq_iff_eq.mp hSym
+  refine fields_of_call (env := env) (by omega)
+    (fun a h => (hPriv a h).elim (fun h => Or.inl (below a (hPrivEq ▸ h))) Or.inr) ?_ ?_ hOk stepOk.1 hD agree
+  · exact fun r => (reach_site_facts walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero hr hSym r).1
+  · exact fun r => (reach_site_facts walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero hr hSym r).2
+
 end LeanSVM.Compiler.PdaWitness
 
 open Lean Elab Command in
@@ -819,5 +930,6 @@ private def counted : Program :=
       { b with stmts := b.stmts.map fun | .constImm 3 _ => .mov 3 9 | s => s } } }
 #guard checkPdaArgs (known.map fun (c, e) => (c, { e with entries := (3, .const 4) :: e.entries })) counted = true
 #guard checkPdaArgs known counted = false
+
 
 end LeanSVM.Compiler.PdaWitness.Probe
