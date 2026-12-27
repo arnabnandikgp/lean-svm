@@ -3,16 +3,29 @@
 # theorem to the generated object. A recognized refusal still fails this gate.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-lake build lean-svm cert-diagnostics Examples.CheckedDepositProof Examples.CheckedDepositEffect
-out=$(mktemp -d .lake/build/checked-deposit.XXXXXX)
+case "${1:-deposit}" in
+  deposit)
+    example=Examples.CheckedDeposit
+    name=deposit
+    expected=d73097b1b5a31240f75b9c4912ccdf8eeb3bac91ed0717bf90b3e80ed091d86d
+    ;;
+  vault)
+    example=Examples.VaultTransfer
+    name=vault
+    expected=24014ba536cda12df49fac2943c26c127b69e0dae8363aacb7187d46ad1b2650
+    ;;
+  *) echo "usage: $0 [deposit|vault]" >&2; exit 2 ;;
+esac
+lake build lean-svm cert-diagnostics "${example}Proof" "${example}Effect"
+out=$(mktemp -d ".lake/build/checked-$name.XXXXXX")
 echo "Transfer evidence in $out"
 bin=.lake/build/bin
-mod=Examples.CheckedDepositProof
-fn=Examples.CheckedDeposit.entry
-so="$out/deposit.so"
+mod="${example}Proof"
+fn="$example.entry"
+so="$out/$name.so"
 lake env "$bin/lean-svm" build "$mod" "$fn" --certify -o "$so"
 hash=$(shasum -a 256 "$so" | cut -d' ' -f1)
-test "$hash" = d73097b1b5a31240f75b9c4912ccdf8eeb3bac91ed0717bf90b3e80ed091d86d
+test "$hash" = "$expected"
 lake env "$bin/cert-diagnostics" "$mod" "$fn" "$so" | tee "$out/diagnostics.log"
 for stage in 'supplied ELF' strict kernel.extern cell.spill cell.host emitted.spill emitted.host; do
   grep -Fxq "ok $stage" "$out/diagnostics.log"
@@ -27,9 +40,9 @@ path=$(sed -n "s/^certificate : //p" "$out/proof.log")
 test -s "${path%.lean}.olean"
 cat > "$out/Payment.lean" <<EOF
 import $cert
-import Examples.CheckedDepositEffect
+import ${example}Effect
 namespace CheckedPayment
-open LeanSVM LeanSVM.Verify LeanSVM.Svm LeanSVM.Compiler.ExecutionContract Examples.CheckedDeposit
+open LeanSVM LeanSVM.Verify LeanSVM.Svm LeanSVM.Compiler.ExecutionContract $example
 theorem paid {c metas signers data progId cpi linked returns z}
     (layout : Assumptions (instrStart c metas signers data progId cpi linked returns))
     (ran : ElfRan $cert.suppliedElf c metas signers data progId cpi linked returns z) :
