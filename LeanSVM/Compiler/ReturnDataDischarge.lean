@@ -1,7 +1,7 @@
 /-
   LeanSVM.Compiler.ReturnDataDischarge (`lean-svm#173`): the host-safety witnesses for `sol_set_return_data` and
-  `sol_sha256`, at the stack pointer every certificate runs with. `certify` refuses other syscalls here
-  (`checkExternSupported`).
+  `sol_sha256`, at the stack pointer every certificate runs with. `checkExternSupported` also admits
+  the allocated reply and comparison sites checked in `AllocHostSafe`.
 -/
 import LeanSVM.Compiler.FrontendDischarge
 import LeanSVM.Compiler.ReturnDataWitness
@@ -23,7 +23,7 @@ def checkExternSupported (ctx : LowerCtx) : Bool :=
     | .letBind _ (.externCall sym _) _ => sym == "sol_set_return_data" || sym == "sol_sha256" || sym == "sol_log_64_" ||
         sym == "sol_get_clock_sysvar" || sym == "sol_get_rent_sysvar" ||
         sym == "sol_create_program_address" || sym == "sol_try_find_program_address" ||
-        sym == "sol_invoke_signed_c"
+        sym == "sol_get_return_data" || sym == "sol_memcmp_" || sym == "sol_invoke_signed_c"
     | _ => true
 
 private theorem frameSpillPrivate_below_acc {p : Program} {fcert : FrameLayoutCert} {ec : FuncCert}

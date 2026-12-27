@@ -2037,6 +2037,19 @@ theorem neverErr0_sysSetReturnData (p len : UInt64) : NeverErr0 (sysSetReturnDat
     decide
   · cases h
 
+theorem neverErr0_sysGetReturnData (p n q : UInt64) : NeverErr0 (sysGetReturnData p n q) := by
+  intro s e s' h
+  unfold sysGetReturnData at h
+  dsimp only at h
+  repeat' split at h
+  all_goals first | (cases h; done) | (cases h; decide)
+
+theorem neverErr0_sysMemcmp (p q n r : UInt64) : NeverErr0 (sysMemcmp p q n r) := by
+  intro s e s' h
+  unfold sysMemcmp at h
+  split at h <;> cases h
+  decide
+
 theorem neverErr0_sysInvokeSignedC (ix infos n seeds k : UInt64) : NeverErr0 (sysInvokeSignedC ix infos n seeds k) := by
   intro s e s' h
   unfold sysInvokeSignedC at h
@@ -2160,6 +2173,8 @@ macro_rules
                  | with_reducible exact neverErr0_sysGetRent _
                  | with_reducible exact neverErr0_sysCreateProgramAddress _ _ _ _
                  | with_reducible exact neverErr0_sysTryFindProgramAddress _ _ _ _ _
+                 | with_reducible exact neverErr0_sysMemcmp _ _ _ _
+                 | with_reducible exact neverErr0_sysGetReturnData _ _ _
                  | with_reducible exact neverErr0_sysInvokeSignedC _ _ _ _ _
                  | exact neverErr0_total (next_total _)
                  | exact neverErr0_total (skip_total _ _)
