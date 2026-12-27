@@ -1907,7 +1907,7 @@ def SafeSyscall (sym : String) : Prop :=
   sym = "sol_log_64_" ∨ sym = "sol_get_clock_sysvar" ∨ sym = "sol_get_rent_sysvar" ∨
     sym = "sol_create_program_address" ∨ sym = "sol_try_find_program_address" ∨
     sym = "sol_invoke_signed_c" ∨ sym = "sol_set_return_data" ∨ sym = "sol_memset_" ∨
-    sym = "sol_get_return_data" ∨ sym = "sol_sha256" ∨ sym = "sol_keccak256" ∨
+    sym = "sol_get_return_data" ∨ sym = "sol_memcmp_" ∨ sym = "sol_sha256" ∨ sym = "sol_keccak256" ∨
     sym = "sol_blake3" ∨ sym = "sol_secp256k1_recover"
 
 theorem clock_meta (p : UInt64) (s : SvmState) : (clockWrite p s).toMeta = s.toMeta := rfl

@@ -231,6 +231,13 @@ private def proofImports (readBack : Bool) : String :=
     than are compiled at a time, so that one dear module does not hold back the rest. -/
 private def sideModules : Nat := 32
 
+/-- Keep large lowering replays bounded even with a single worker.
+This controls grouping only. The module joining the checks still needs
+each original theorem by name. -/
+def loweringModuleCount (chunks jobs : Nat) : Nat :=
+  if chunks < 16 || (jobs < 2 && chunks < 64) then 0
+  else min chunks (max jobs ((chunks + 3) / 4))
+
 /-- Compiles `names`, `jobs` at a time, in the order given as far as the workers are free. -/
 private def compileAll (compile : String → IO IO.Process.Output) (jobs : Nat) (names : List String) :
     IO (List IO.Process.Output) := do
@@ -250,9 +257,8 @@ private def compileAll (compile : String → IO IO.Process.Output) (jobs : Nat) 
   outs.get
 
 /-- The certificate's modules and, if they do not read the lowered code back, why not. Or why the
-    program is outside the supported class. With `jobs ≥ 2` and enough lowering chunks, these go
-    into `jobs` modules of their own, and the other theorems that need the base only into up to `sideModules`
-    more. -/
+    program is outside the supported class. For a large program, spread lowering checks
+    over small modules independently of the number of workers. -/
 def renderKernelModules (env : Environment) (modName targetMod : String) (entry : Name)
     (res : CertifiedCompileResult) (so : ByteArray) (jobs : Nat) :
     Except String (KernelModules × Option String) := do
@@ -288,8 +294,8 @@ def renderKernelModules (env : Environment) (modName targetMod : String) (entry 
   let imports := proofImports meaning.isSome
   let tail := rest ++
     dischargeSection entryStr defs param so (statesCertifiedElf res) meaning ++ footer
-  let count := min jobs parts.chunks.length
-  if jobs < 2 || parts.chunks.length < 16 then
+  let count := loweringModuleCount parts.chunks.length jobs
+  if count == 0 then
     let whole := { parts with rest := tail }
     return ({ base := none, chunks := [], final := imports ++ whole.whole }, whyNot)
   -- Round robin: the later chunks are the dearer ones.
@@ -440,7 +446,7 @@ def certify (env : Environment) (targetMod : String) (entry : Name)
   if let some (name, _) := mods.base then
     outs := [← compile name]
   if outs.all (·.exitCode == 0) then
-    outs := outs ++ (← compileAll compile jobs (mods.chunks.map (·.1)))
+    outs := outs ++ (← compileAll compile (max jobs 1) (mods.chunks.map (·.1)))
   if outs.all (·.exitCode == 0) then
     outs := outs ++ [← compile modName]
   let text := "".intercalate (outs.map fun o => o.stdout ++ o.stderr)

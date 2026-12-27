@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 lake build cert-diagnostics lean-svm Examples.CertificateCases LeanSVM.Svm.CertSyscallProg \
-  LeanSVM.Compiler.MeaningTcb LeanSVM.Svm.ElfStepBridge Tests.ReturnWindow
+  LeanSVM.Compiler.MeaningTcb LeanSVM.Svm.ElfStepBridge Tests.ReturnWindow Tests.ReplayBatch
 out=$(mktemp -d .lake/build/diagnostics.XXXXXX)
 echo "Diagnostic evidence in $out"
 bin=.lake/build/bin
@@ -37,7 +37,15 @@ grep -Fq 'unsupported sol_invoke_signed_c ' "$out/invokeEntry.log"
 probe "$example" readReply 2
 grep -Fq 'unsupported sol_get_return_data ' "$out/readReply.log"
 probe "$example" compare 2
-grep -Fq 'syscall=sol_memcmp_' "$out/compare.log"
+grep -Fxq 'ok strict' "$out/compare.log"
+grep -Fq 'unsupported sol_memcmp_ ' "$out/compare.log"
+# A lowering-only change must leave the original compatibility ELF intact.
+grep -Fq 'bytes=472 sha256=500fe8f22acef40813c1f2781d283ea280fbf09d23d7d01d3209a7e9f8355914' "$out/compare.log"
+if lake env "$bin/lean-svm" certify "$example" "$example.compare" --kernel-proof >"$out/compare.kernel" 2>&1; then
+  echo "Unexpected proof for comparison. Review the supported-call boundary." >&2
+  exit 1
+fi
+grep -Fq 'kernel-proof FAIL (Examples.CertificateCases.compare): unsupported syscall' "$out/compare.kernel"
 probe "$example" helper 0
 grep -Fxq 'ok cell.spill' "$out/helper.log"
 for fn in returned helperReturn; do
