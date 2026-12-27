@@ -684,6 +684,14 @@ private partial def read (parent : String) (path : List Nat) (env : Env) :
     let xs ← [a, b].mapM (word env)
     endsWith ".erased" s!"{svm}sysSetReturnData {" ".intercalate (xs.map (·.1))}"
       s!"{lib}node_returnData {argList (xs.map (·.2))}"
+  | .letBind v (.externCall "sol_invoke_signed_c" [.var a1, .var a2, .var a3, .var a4, .var a5])
+      (.letBind v' (.ctor 0 [.var r, .erased]) (.cases s ((0, [x, y], b) :: _) none)) => do
+    unless v' == v && r == v && s == v do fail "a call in another shape"
+    let xs ← [a1, a2, a3, a4, a5].mapM (word env)
+    let env' := (y, local' .erased) :: (x, local' (.word s!"x{x}")) :: env
+    let (t, q) ← enter parent (path ++ [0, 0, 1]) env' b
+    pure (s!"{svm}sysInvokeSignedC {" ".intercalate (xs.map (·.1))} >>= fun x{x} =>\n{t}",
+      (s!"refine {lib}node_invoke {argList (xs.map (·.2))} (fun x{x} _ => ?_)") :: q)
   | .letBind v (.externCall sym args@(_ :: _ :: _))
       (.letBind v' (.ctor 0 [.var r, .erased]) (.cases s ((0, [x, y], b) :: _) none)) => do
     let some (act, name) := [("sol_create_program_address", "sysCreateProgramAddress", "createAddress"),
@@ -857,8 +865,10 @@ private partial def read (parent : String) (path : List Nat) (env : Env) :
     let guardArg := if premise.isSome && (jumpsGuarded || selfInside) then " hg" else ""
     let facts := String.join (inside.map fun f => s!" {hypName known' f}") ++ guardArg
     let outer := (jumps jb).map fun k => s!" hj{k}"
-    let look := s!" (by simp [{lib}look, _root_.LeanSVM.Compiler.LowerSemantics.litVal, *])"
-    let looks := String.join <| taken.map fun x => String.join (x.facts.map (s!" {·}")) ++ look
+    -- Where the variable of a parameter or of `env` stands is known: `simp` would try everything in the context.
+    let looks := String.join <| ← (i.reads.zip taken).mapM fun (v, x) => do
+      let look ← if ps.contains v then pure "_root_.rfl" else pure (← bound env v).proof
+      pure (String.join (x.facts.map (s!" {·}")) ++ s!" ({look})")
     let shift := (jumps b).filter (· != j) |>.map fun k =>
       s!"replace hj{k} := {lib}join_cons (g := g{j}) hj{k} (show (({j} : _root_.Nat) == {k}) = false by decide)"
     modify fun s => { s with joins := s.joins.filter (·.1 != j) }
@@ -1415,7 +1425,7 @@ private def readFunction (m : MonoProgram) (entry : String) (sig : Lean.Name →
           result := if next.differs then some .ignored else start.result }
   unless settled do .error s!"the join points of {f.name}"
   let differs := st.differs
-  if differs && (isEntry || measure.isSome) then .error s!"successes of {f.name} return `()` in two ways"
+  if differs && measure.isSome then .error s!"successes of {f.name} return `()` in two ways"
   let s := { s with result := st.result }
   let enc := (s.result.map resultEnc).getD (unitEnc st.unit)
   let freeWords := (f.params.zipIdx.filter fun (_, i) => i < s.words)
@@ -1450,7 +1460,10 @@ private def readFunction (m : MonoProgram) (entry : String) (sig : Lean.Name →
   let runValue := match inRange checks with
     | some c => s!"if {c} then {runValue} else fun _ => _root_.Option.none"
     | none => runValue
-  let source := if isEntry then
+  let source := if isEntry && differs then
+      s!"theorem meaningEntry_source \{β : Type} (k : {svm}SolanaM β) :\n" ++
+      s!"    ({fn} {svm}ACC_MEM_LO >>= fun _ => k) = (_root_.{entry} {svm}ACC_MEM_LO >>= fun _ => k) := by\n"
+    else if isEntry then
       -- The entry is compared with the source at the address where the input is.
       s!"theorem meaningEntry_source : {fn} {svm}ACC_MEM_LO = _root_.{entry} {svm}ACC_MEM_LO := by\n"
     else
@@ -1617,17 +1630,18 @@ private def closingText (m : MonoProgram) (entry : String) (st : State) (read : 
   let some entryOwn := st.own.find? (·.name == m.entry) | .error "entry"
   let proofs := String.join (cases.map fun c => s!"    · exact {c}\n")
   let rcases := " | ".intercalate (cases.map (fun _ => "rfl") ++ ["h"])
-  let correspondence (name statement proof last : String) : String :=
+  let correspondence (space name statement proof last : String) : String :=
     s!"theorem {name} (P : _root_.LeanSVM.Compiler.LowerObservation.Input → " ++
       "_root_.LeanSVM.SvmState → Prop)\n" ++
     "    (hP : ∀ x s, P x s → x.ptr = _root_.LeanSVM.ACC_MEM_LO) :\n" ++
-    s!"    _root_.LeanSVM.Compiler.ExecutionContract.{statement} P _root_.{entry} monoProg " ++
+    s!"    _root_.LeanSVM.Compiler.{space}.{statement} P _root_.{entry} monoProg " ++
       "monoRodata :=\n" ++
     s!"  {lib}{proof} monoProg monoRodata ({lib}table meaningFns) meaningFns_ok\n" ++
     s!"    _root_.{entry} {param} (monoProg.decls[{entryIndex}]'(by decide)).body _root_.rfl P hP\n" ++
-    s!"    {entryOwn.enc} (fun mc =>\n" ++
-    s!"      _root_.congrArg (fun a => {lib}liftStep {entryOwn.enc} a mc)\n" ++
-    s!"        meaningEntry_source){last}\n\n"
+    (if entryOwn.differs then s!"    (fun mc => {lib}lift_dropped (meaningEntry_source _) mc){last}\n\n" else
+      s!"    (fun mc => ⟨{entryOwn.enc},\n" ++
+      s!"      _root_.congrArg (fun a => {lib}liftStep {entryOwn.enc} a mc)\n" ++
+      s!"        meaningEntry_source⟩){last}\n\n")
   return s!"theorem meaningFns_ok : {lib}CallsOk monoProg monoRodata ({lib}table meaningFns) :=\n" ++
     s!"  {lib}table_ok monoProg monoRodata meaningFns fun f hf => by\n" ++
     s!"    simp only [meaningFns, _root_.List.mem_cons] at hf\n" ++
@@ -1635,13 +1649,18 @@ private def closingText (m : MonoProgram) (entry : String) (st : State) (read : 
     s!"    · cases h\n\n" ++
     s!"theorem neverErr0 : _root_.LeanSVM.Compiler.FrontendDischarge.NeverErr0\n" ++
     s!"    (_root_.{entry} {svm}ACC_MEM_LO) := by\n" ++
-    s!"  rw [← meaningEntry_source]\n" ++
-    s!"  exact {entryOwn.fnName}_codes _\n\n" ++
-    correspondence "meaningCorrespondenceOrRefuses" "SourceCorrespondenceOrRefusesOn"
+    (if entryOwn.differs then
+      s!"  exact _root_.LeanSVM.Compiler.FrontendDischarge.NeverErr0.of_dropped (meaningEntry_source _) " ++
+        s!"({entryOwn.fnName}_codes _)\n\n"
+    else s!"  rw [← meaningEntry_source]\n  exact {entryOwn.fnName}_codes _\n\n") ++
+    correspondence "ExecutionContract" "meaningCorrespondenceOrRefuses" "SourceCorrespondenceOrRefusesOn"
       "sourceCorrespondenceOrRefuses" "" ++
+    -- What a program that calls others is certified with.
+    correspondence "Meaning" "meaningCorrespondenceWithCode" "CorrespondenceWithCodeOn"
+      "sourceCorrespondenceWithCode" "" ++
     -- Without a syscall that can be refused, no run of the source is excused.
     (if LeanSVM.Compiler.Meaning.noRefusal m then
-      correspondence "meaningCorrespondence" "SourceCorrespondenceOn" "sourceCorrespondence" " (by decide +kernel)"
+      correspondence "ExecutionContract" "meaningCorrespondence" "SourceCorrespondenceOn" "sourceCorrespondence" " (by decide +kernel)"
     else "")
 
 /-- What came of one function of a program: its text, or why it is not read. -/

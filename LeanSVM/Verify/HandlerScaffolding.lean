@@ -16,9 +16,6 @@
        `RelTrace.inv_of_guarded_step_inv`, `RelTrace.inv_rel_of_step`).
     5. Generic N-bucket conservation combinator `BucketConserved` and
        `BucketConserved.preserved_of_delta`.
-
-  Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only):
-  ZERO `sorry`, ZERO `axiom`, ZERO `bv_decide`, ZERO `native_decide`, ZERO heartbeat bumps.
 -/
 import LeanSVM.Verify.HandlerFootprintCore
 import LeanSVM.Verify.ProgramTrace
@@ -30,7 +27,7 @@ open LeanSVM
 open LeanSVM.Verify.DoStep
 
 /-! ===========================================================================
-    SECTION 1: NON-WRAPPING ACCOUNT-MEMORY SPANS (`SpanValid`)
+    1. Non-wrapping account-memory spans (`SpanValid`)
     =========================================================================== -/
 
 /-- Valid account-memory span `[base, base + sz)` strictly above stack memory without 64-bit wrap. -/
@@ -117,7 +114,7 @@ theorem ValidSerializedInput.slot_dataSpanValid {s : SvmState} {input : Ptr}
   exact ⟨by rw [hDataAdd]; omega, by rw [hDataAdd]; omega⟩
 
 /-! ===========================================================================
-    SECTION 2: `MemStackOr`, `AccMemUnchanged`, FRAMING & READBACK AGREEMENT
+    2. `MemStackOr`, `AccMemUnchanged`, framing and readback agreement
     =========================================================================== -/
 
 /-- Region combining stack memory `[0, STACK_MEM_HI)` with a write-footprint predicate `writes`. -/
@@ -296,7 +293,7 @@ theorem MemStackOr.readPubkey_outside {s1 s2 : SvmState} {writes : Ptr → Prop}
     h.elim (fun hlt => by unfold inSpan at hx; omega) (hDisj x hx)
 
 /-! ===========================================================================
-    SECTION 3: CURSOR-ADVANCE COMBINATOR (`bind_nextCursor_at_ok`)
+    3. Cursor-advance combinator (`bind_nextCursor_at_ok`)
     =========================================================================== -/
 
 /-- One-step cursor-advance eliminator over `ValidSerializedInput`: replaces repeated
@@ -324,7 +321,7 @@ theorem bind_nextCursor_at_ok_iff {β : Type} {s s' : SvmState} {input : Ptr}
    fun hR => (bind_ok_iff ..).mpr ⟨_, s, hv.nextCursor_at hk, hR⟩⟩
 
 /-! ===========================================================================
-    SECTION 4: GENERIC `RelTrace` INVARIANT-LIFT & N-BUCKET CONSERVATION
+    4. `RelTrace` invariant lifts and N-bucket conservation
     =========================================================================== -/
 
 /-- Fold any single-step invariant preservation proof across an arbitrary-length `RelTrace`. -/

@@ -59,14 +59,20 @@ Where the model differs from the chain:
   after a call; nothing in the DSL does that (`lean-svm#237`).
 - The model refuses some calls that Solana runs, and there the theorem's claim that the ELF cannot succeed does not
   hold: a writable meta of an executable account, and an account info that resizes an account which the caller hands
-  to another owner in the same call (both `lean-svm#267`).
+  to another owner in the same call, or an account info that is not among the metas and says a length more than
+  10240 bytes over the recorded one (all `lean-svm#267`).
 
 A theorem with premises that nothing satisfies says nothing. Look for the witness that goes with a promise.
 
 ## Not covered
 
-- `--kernel-proof` refuses programs that call other programs, and programs with stack buffers that call anything but
-  the log, clock, rent and compute-unit syscalls. A program with `.rodata` gets the theorem `ChainRefines`
+- `--kernel-proof` refuses programs with stack buffers that call anything but the log, clock, rent and compute-unit
+  syscalls and, as follows, other programs. It certifies a call to another program only if the call's account infos lie
+  in a stack buffer of the program, and a lemma tagged `calls_clear_lemma` shows what the
+  call reads. A program with
+  read-only data that calls other programs is not supported yet, nor is one of them with a call depth over 32. Calls:
+  see [#267](https://github.com/aeyakovenko/lean-svm/issues/267).
+- A program with `.rodata` gets the theorem `ChainRefines`
   ([`Svm/Chain.lean`](LeanSVM/Svm/Chain.lean)) in place of `CertifiedElf`.
 - `--certify` runs its checks as native code and the kernel checks nothing about that one program.
 - The read-bounds check (`--require-read-bounds`, and a status line of `certify`) is an additional check and no part of

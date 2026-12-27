@@ -6,9 +6,9 @@
       `Transfer` (op 3), `TransferChecked` (op 12), `MintTo` (op 7), `Burn` (op 8).
     - Token-2022 (`token2022CpiHandler` / `Token2022Cpi`):
       `TransferChecked` (op 12) (alongside `InitializeAccount3` op 18 in `Token2022Cpi`).
-      Token-2022 `Transfer` (op 3), `MintTo` (op 7), and `Burn` (op 8) are NOT modeled.
+      Token-2022 `Transfer` (op 3), `MintTo` (op 7), and `Burn` (op 8) are not modeled.
   `UnifiedTokenCpiPrep` / `UnifiedMintBurnPrep` are conditional post-CPI `commitTx`-lifting
-  bundles whose premises MUST be discharged by the modeled CPI-execution constructors below.
+  bundles whose premises must be discharged by the modeled CPI-execution constructors below.
 -/
 import LeanSVM.Verify.TokenCpiBridge
 import LeanSVM.Verify.Hygiene
@@ -188,7 +188,7 @@ private theorem commitTx_token_slot_readback {c metas signers ix progId sPost to
 
 /-- Conditional post-CPI `commitTx`-lifting bundle for SPL Token v1 (`Transfer` op 3 /
     `TransferChecked` op 12) and Token-2022 (`TransferChecked` op 12).
-    IMPORTANT: Its premises MUST be discharged from an actual modeled CPI execution via
+    Its premises must be discharged from an actual modeled CPI execution via
     `UnifiedTokenCpiPrep.of_splTransfer_cpi` or `UnifiedTokenCpiPrep.of_token2022_transferChecked_cpi`. -/
 structure UnifiedTokenCpiPrep (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
     (ix : ByteArray) (progId : Pubkey) (sPost : SvmState)
@@ -322,7 +322,7 @@ private theorem slot_accountAuthBound_of_mem {c metas signers ix progId}
     rw [hAmtEq]
     exact hAmt
 
-/-- **Modeled SPL Token v1 `TransferChecked` CPI Constructor (`UnifiedTokenCpiPrep.of_splTransfer_cpi`)**:
+/-- Modeled SPL Token v1 `TransferChecked` CPI Constructor (`UnifiedTokenCpiPrep.of_splTransfer_cpi`):
     Derives balances, no-wrap bounds, frame, and owner/delegate-bound authority directly from a
     successful `defaultCpiHandler` execution (`SplTransferAuto` / `TokenCpiBridge`). -/
 noncomputable def UnifiedTokenCpiPrep.of_splTransfer_cpi {c metas signers ix progId sPost IsExtraDirty}
@@ -385,7 +385,7 @@ noncomputable def UnifiedTokenCpiPrep.of_splTransfer_cpi {c metas signers ix pro
     ⟨hSigner, slot_accountAuthBound_of_mem hBounds src hSrcSz hAuthKey hAuthRaw⟩,
     hLe, hNoOv, hSrcMeta, hDstMeta, hSrcLamPost, hDstLamPost, hSB, hDB, hOther, hOtherLive⟩
 
-/-- **Modeled Token-2022 `TransferChecked` CPI Constructor (`UnifiedTokenCpiPrep.of_token2022_transferChecked_cpi`)**:
+/-- Modeled Token-2022 `TransferChecked` CPI Constructor (`UnifiedTokenCpiPrep.of_token2022_transferChecked_cpi`):
     Derives balances, no-wrap bounds, frame, and owner/delegate-bound authority directly from a
     successful `token2022CpiHandler` execution (`Token2022Cpi` / `TokenCpiBridge`). -/
 noncomputable def UnifiedTokenCpiPrep.of_token2022_transferChecked_cpi
@@ -467,7 +467,7 @@ private theorem commitTx_mint_slot_readback {c metas signers ix progId sPost tok
 
 /-- Conditional post-CPI `commitTx`-lifting bundle for SPL Token v1 `MintTo` (op 7) or `Burn`
     (op 8) under `defaultCpiHandler`. Token-2022 MintTo/Burn is not modeled by `token2022CpiHandler`.
-    IMPORTANT: Its premises MUST be discharged from an actual modeled CPI execution via
+    Its premises must be discharged from an actual modeled CPI execution via
     `UnifiedMintBurnPrep.of_splMintTo_cpi` or `UnifiedMintBurnPrep.of_splBurn_cpi`. -/
 structure UnifiedMintBurnPrep (op : MintBurnOp) (c : Chain) (metas : List TxAccMeta)
     (signers : List Pubkey) (ix : ByteArray) (progId : Pubkey) (sPost : SvmState)
@@ -598,7 +598,7 @@ private theorem mintTok_slot_geom {c metas signers ix}
     dsimp only [CpiWritableSlot.ptr] at hM36 hT64 hMT ⊢
     exact hMT.elim (fun h => Or.inr (by omega)) (fun h => Or.inl (by omega))
 
-/-- **Modeled SPL Token v1 `MintTo` (op 7) CPI Constructor (`UnifiedMintBurnPrep.of_splMintTo_cpi`)**:
+/-- Modeled SPL Token v1 `MintTo` (op 7) CPI Constructor (`UnifiedMintBurnPrep.of_splMintTo_cpi`):
     Derives `MintAuthBound`, no-overflow bounds, post-CPI supply & recipient balance, and frame
     directly from a successful `defaultCpiHandler` execution (`TokenCpiBridge`). -/
 noncomputable def UnifiedMintBurnPrep.of_splMintTo_cpi {c metas signers ix progId sPost IsExtraDirty}
@@ -650,7 +650,7 @@ noncomputable def UnifiedMintBurnPrep.of_splMintTo_cpi {c metas signers ix progI
     ⟨hSigner, hAuthB⟩, ⟨hSOv, hBOv⟩, hMintMeta, hTokMeta, hMintLamPost, hTokLamPost,
     hSup, hBal, hOther, hOtherLive⟩
 
-/-- **Modeled SPL Token v1 `Burn` (op 8) CPI Constructor (`UnifiedMintBurnPrep.of_splBurn_cpi`)**:
+/-- Modeled SPL Token v1 `Burn` (op 8) CPI Constructor (`UnifiedMintBurnPrep.of_splBurn_cpi`):
     Derives owner/delegate-bound authority, no-underflow bounds, post-CPI supply & holder balance,
     and frame directly from a successful `defaultCpiHandler` execution (`TokenCpiBridge`). -/
 noncomputable def UnifiedMintBurnPrep.of_splBurn_cpi {c metas signers ix progId sPost IsExtraDirty}

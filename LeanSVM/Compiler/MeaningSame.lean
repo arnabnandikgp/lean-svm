@@ -39,6 +39,10 @@ theorem src_fail_bind {α β : Type} (c : UInt64) (f : α → SolanaM β) :
 theorem src_ite_bind {α β : Type} (c : Prop) [Decidable c] (x y : SolanaM α) (f : α → SolanaM β) :
     (if c then x else y) >>= f = if c then x >>= f else y >>= f := by split <;> rfl
 
+/-- An action can be written as what it does in a state. -/
+theorem fun_ite {β : Type} {c : Prop} [Decidable c] (x y : SolanaM β) :
+    (fun s => if c then x s else y s : SolanaM β) = if c then x else y := by split <;> rfl
+
 theorem bind_same {α β : Type} (a : SolanaM α) {f g : α → SolanaM β} (h : ∀ x, f x = g x) :
     (a >>= f) = (a >>= g) := by
   rw [funext h]
@@ -124,12 +128,20 @@ private def viaShift (lemmaName : Name) (e : Expr) (rhs : UInt64 → Expr → Ex
   let thm ← mkConstWithFreshMVarLevels lemmaName
   let (args, _, ty) ← forallMetaTelescope (← inferType thm)
   unless ← isDefEq ty (← mkEq e r) do return .continue
+  -- For a remainder the exponent only occurs in the premise.
+  for a in args.pop do
+    unless ← a.mvarId!.isAssigned do a.mvarId!.assign (toExpr k)
   let h := args.back!
   h.mvarId!.assign (← mkDecideProof (← instantiateMVars (← inferType h)))
   return .visit { expr := r, proof? := ← instantiateMVars (mkAppN thm args) }
 
 simproc_decl mulPower ((_ : UInt64) * _) := fun e =>
   viaShift ``mul_shl e fun _ x k => mkAppM ``HShiftLeft.hShiftLeft #[x, k]
+/-- The factor can also stand on the left. -/
+simproc_decl powerMul ((_ : UInt64) * _) := fun e => do
+  let (c, x) := (e.appFn!.appArg!, e.appArg!)
+  if (← getOfNatValue? c ``UInt64).isNone || (← getOfNatValue? x ``UInt64).isSome then return .continue
+  return .visit { expr := ← mkAppM ``HMul.hMul #[x, c], proof? := mkApp2 (mkConst ``UInt64.mul_comm) c x }
 simproc_decl divPower ((_ : UInt64) / _) := fun e =>
   viaShift ``div_shr e fun _ x k => mkAppM ``HShiftRight.hShiftRight #[x, k]
 simproc_decl modPower ((_ : UInt64) % _) := fun e =>
@@ -285,6 +297,11 @@ theorem flag_known_false {α : Type} (F : (p : Prop) → [Decidable p] → α) (
   subst h
   congr
 
+theorem default64 : (default : UInt64) = 0 := rfl
+theorem default32 : (default : UInt32) = 0 := rfl
+theorem default16 : (default : UInt16) = 0 := rfl
+theorem default8 : (default : UInt8) = 0 := rfl
+
 theorem ite_known_true {α : Type} (c : Prop) [Decidable c] (x y : α) (h : c = True) : (if c then x else y) = x :=
   ite_eq_left (of_eq_true h)
 
@@ -305,9 +322,25 @@ structure Env where
   blocks : NameSet
   /-- Those that are reached in several ways. -/
   joins : NameSet
+  /-- The definitions that are unfolded. -/
+  defs : NameSet
   /-- Rewrites conditions and values. -/
   rules : Simp.Context
   simprocs : Simp.SimprocsArray
+
+/-- A condition that was matched, whether it holds, and the proof of `c = True` or `c = False`. -/
+structure Fact where
+  cond : Expr
+  holds : Bool
+  proof : Expr
+
+/-- A jump to a join point. -/
+structure Jump where
+  /-- Its source is as it is written. -/
+  goal : MVarId
+  known : Array Fact
+  /-- The source where all that is known holds. -/
+  source : Simp.Result
 
 structure State where
   /-- Blocks that are reached in one way, each still to be opened. -/
@@ -315,7 +348,7 @@ structure State where
   /-- The jumps to join points that are still to be proved, by the constants `true` and `false` among their
   arguments: a computed `Bool` goes into a join point as one or the other, and the source has taken that
   branch already. -/
-  jumps : Array (Name × Array Bool × Array MVarId) := #[]
+  jumps : Array (Name × Array Bool × Array Jump) := #[]
   /-- What becomes a theorem of its own, with its proof. A proof uses only later ones. -/
   lemmas : Array (MVarId × MVarId) := #[]
 
@@ -390,24 +423,44 @@ private def bindAfter (e m k : Expr) (r : Simp.Result) : MetaM Simp.Result := do
   let h ← mkExpectedTypeHint h (← mkEq m r.expr)
   return { expr := whole, proof? := ← app ``bind_congr #[e.getArg! (n - 4), e.getArg! (n - 3), m, r.expr, h, k] }
 
+/-- `e` with every field that is taken of a written structure as the field itself. -/
+partial def takeFields (env : Environment) (e : Expr) : Expr := e.replace fun t => do
+  let .const n _ := t.getAppFn | none
+  let info ← env.getProjectionFnInfo? n
+  let args := t.getAppArgs
+  -- It can be a field of a field.
+  let s := takeFields env (← args[info.numParams]?)
+  let .const c _ := s.getAppFn | none
+  guard (!info.fromClass && c == info.ctorName && args.size == info.numParams + 1)
+  let field ← s.getAppArgs[info.numParams + info.i]?
+  return takeFields env field
+
 /-- The first step of `e` that is not a `pure`, a `let` or a match on a known constructor.
-`value` brings a value to its form before it is copied to where it is used. -/
-partial def head (value : Expr → MetaM Simp.Result) (e : Expr) : MetaM Simp.Result := do
-  let e := e.consumeMData.headBeta
+`value` brings a value to its form before it is copied to where it is used. Without `copies`, what follows an `if`
+is not copied into its arms, unless one of them ends there. -/
+partial def head (value : Expr → MetaM Simp.Result) (e : Expr) (copies := true) : MetaM Simp.Result := do
+  let e := e.consumeMData.headBeta.eta
+  if let .lam s σ b info := e then
+    if b.isAppOfArity ``ite 5 && !(b.getArg! 1).hasLooseBVars && σ.isConstOf ``SvmState then
+      let a := b.getAppArgs
+      let arms := #[a[3]!, a[4]!].map fun x => (Expr.lam s σ x info).eta
+      let rhs ← app ``ite #[← mkAppM ``SolanaM #[a[0]!.appArg!], a[1]!, a[2]!, arms[0]!, arms[1]!]
+      let proof ← mkExpectedTypeHint (← app ``fun_ite #[none, a[1]!, a[2]!, arms[0]!, arms[1]!]) (← mkEq e rhs)
+      return ← ({ expr := rhs, proof? := proof } : Simp.Result).mkEqTrans (← head value rhs copies)
   let within (d : Expr) (put : Expr → Expr) : MetaM Simp.Result := do
     let r ← value d
     let some h := (← stated d r).proof? | return { expr := put r.expr }
     let f ← withLocalDeclD `d (← inferType d) fun x => mkLambdaFVars #[x] (put x)
     return { expr := put r.expr, proof? := ← mkCongrArg f (← mkExpectedTypeHint h (← mkEq d r.expr)) }
   if let .letE _ t v b _ := e then
-    if t.isProp then return ← head value (b.instantiate1 v)
+    if t.isProp then return ← head value (b.instantiate1 v) copies
     let r ← within v b.instantiate1
-    return ← r.mkEqTrans (← head value r.expr)
+    return ← r.mkEqTrans (← head value r.expr copies)
   if let some (m₀, k) := bindParts? e then
     let n := e.getAppNumArgs
     let α := e.getArg! (n - 4)
     let β := e.getArg! (n - 3)
-    let r ← head value m₀
+    let r ← head value m₀ copies
     let m := r.expr
     let start ← bindAfter e m₀ k r
     let onwards (rhs proof : Expr) : MetaM Simp.Result :=
@@ -420,11 +473,15 @@ partial def head (value : Expr → MetaM Simp.Result) (e : Expr) : MetaM Simp.Re
       let rule := if m.isAppOf ``SolanaM.pure then ``src_pure_bind' else ``src_pure_bind
       let next ← onwards (k.beta #[a]) (← app rule #[α, β, a, k])
       let r ← within a fun a => k.beta #[a]
-      return ← next.mkEqTrans (← r.mkEqTrans (← head value r.expr))
+      -- A structure would be written out wherever one of its fields is used.
+      let r := { r with expr := takeFields (← getEnv) r.expr }
+      return ← next.mkEqTrans (← r.mkEqTrans (← head value r.expr copies))
     if m.isAppOf ``SolanaM.fail then
       return ← onwards (← app ``SolanaM.fail #[β, m.appArg!]) (← app ``src_fail_bind #[α, β, m.appArg!, k])
     if m.isAppOfArity ``ite 5 then
       let a := m.getAppArgs
+      let ends (e : Expr) : Bool := e.consumeMData.isAppOf ``SolanaM.fail
+      unless copies || ends a[3]! || ends a[4]! do return start
       let rhs ← app ``ite #[← mkAppM ``SolanaM #[β], a[1]!, a[2]!, ← bindLike e a[3]! k, ← bindLike e a[4]! k]
       return ← onwards rhs (← app ``src_ite_bind #[α, β, a[1]!, a[2]!, a[3]!, a[4]!, k])
     return start
@@ -432,8 +489,8 @@ partial def head (value : Expr → MetaM Simp.Result) (e : Expr) : MetaM Simp.Re
   if let some info ← matchMatcherApp? e then
     if h : info.discrs.size = 1 then
       let r ← within info.discrs[0] fun d => { info with discrs := #[d] }.toExpr
-      if let some r' ← reduceKnown? r.expr then return ← (← r.mkEqTrans r').mkEqTrans (← head value r'.expr)
-    else if let some r ← reduceKnown? e then return ← r.mkEqTrans (← head value r.expr)
+      if let some r' ← reduceKnown? r.expr then return ← (← r.mkEqTrans r').mkEqTrans (← head value r'.expr copies)
+    else if let some r ← reduceKnown? e then return ← r.mkEqTrans (← head value r.expr copies)
     -- A match on an `if`: the `if` goes outside.
     if h : info.discrs.size = 1 then
       let d := info.discrs[0].consumeMData
@@ -448,24 +505,47 @@ partial def head (value : Expr → MetaM Simp.Result) (e : Expr) : MetaM Simp.Re
         return { expr := rhs, proof? := proof }
   return { expr := e }
 
-/-- A condition that was matched, whether it holds, and the proof of `c = True` or `c = False`. -/
-structure Fact where
-  cond : Expr
-  holds : Bool
-  proof : Expr
-
 def factOf (c h : Expr) (holds : Bool) : MetaM Fact :=
   return ⟨c, holds, ← mkAppOptM (if holds then ``eq_true else ``eq_false) #[c, h]⟩
+
+/-- The name of a hypothesis `a → b` that a join has kept: the jumps where `a` holds know `b`. -/
+def impliedName : Name := `implied
+
+/-- The fact that `h : e` states. -/
+def factBy (e h : Expr) : MetaM Fact :=
+  match e.not? with
+  | some c => factOf c h false
+  | none => factOf e h true
+
+/-- What follows from `h : a → b` with the facts known: `b` if `a` holds, and `¬a` if `b` does not. -/
+def implied? (facts : Array Fact) (h a b : Expr) : MetaM (Option Fact) := do
+  let decided? (e : Expr) : MetaM (Option (Bool × Expr)) := do
+    let c := e.not?.getD e
+    let some f := facts.find? (·.cond == c) | return none
+    let p ← if f.holds then mkOfEqTrue f.proof else mkOfEqFalse f.proof
+    if e.not?.isNone then return some (f.holds, p)
+    return some (!f.holds, ← if f.holds then mkAppM ``not_not_intro #[p] else pure p)
+  if let some (true, p) ← decided? a then return some (← factBy b (mkApp h p))
+  if let some (false, p) ← decided? b then
+    let p ← mkAppM ``mt #[h, p]
+    match a.not? with
+    | some c => return some (← factOf c (← mkAppOptM ``Classical.byContradiction #[c, p]) true)
+    | none => return some (← factOf a p false)
+  return none
 
 /-- The conditions that were matched so far. -/
 def conditions : MetaM (Array Fact) := do
   let mut out := #[]
+  let mut implications := #[]
   for d in ← getLCtx do
     if d.isImplementationDetail then continue
     if ← isProp d.type then
-      match (← instantiateMVars d.type).not? with
-      | some c => out := out.push (← factOf c d.toExpr false)
-      | none => out := out.push (← factOf (← instantiateMVars d.type) d.toExpr true)
+      let t ← instantiateMVars d.type
+      if d.userName.eraseMacroScopes == impliedName then
+        if let .forallE _ a b _ := t then implications := implications.push (d.toExpr, a, b)
+      else out := out.push (← factBy t d.toExpr)
+  for (h, a, b) in implications do
+    if let some f ← implied? out h a b then out := out.push f
   return out
 
 /-- An `if` on `true = true` or `false = true`. -/
@@ -543,6 +623,20 @@ def takeBranches (facts : Array Fact) (e : Expr) : MetaM Simp.Result := do
     return .done { expr := e }
   return (← Simp.main e ctx {} { pre, post }).1
 
+/-- The known branches of `e`, an `if`, down to what it does first. What comes later stays as it is written: jumps
+to one join point know different things, and what they have in common has to be seen there. -/
+partial def takeFirst (facts : Array Fact) (e : Expr) : MetaM Simp.Result := do
+  unless e.isAppOfArity ``ite 5 do return { expr := e }
+  let a := e.getAppArgs
+  let r ← withLocalDeclsDND #[(`x, a[0]!), (`y, a[0]!)] fun xs => do
+    let e := mkAppN e.getAppFn (a.extract 0 3 ++ xs)
+    let r ← takeBranches facts e
+    let arms := a.extract 3 5
+    return { expr := r.expr.replaceFVars xs arms, proof? := ← r.proof?.mapM fun h => do
+      return mkAppN (← mkLambdaFVars xs (← mkExpectedTypeHint h (← mkEq e r.expr))) arms : Simp.Result }
+  if r.expr.isAppOfArity ``ite 5 then return r
+  r.mkEqTrans (← takeFirst facts r.expr)
+
 /-- An `if` on `&&`, `||`, `!` and the like as `if`s on their operands, in all of its branches. The source has
 copies of a branch, and all of them have to come out the same. -/
 partial def split (e : Expr) : MetaM Simp.Result := do
@@ -592,9 +686,51 @@ def structOf? (e : Expr) : MetaM (Option Simp.Result) := do
     (g, h, out) := (.app g u, .app h v, .app out w)
   return some { expr := out, proof? := proof }
 
+/-- `>>=` and `pure` of another monad than `SolanaM`, such as a reader of a record, as its instance says. -/
+def otherMonad? (e : Expr) : MetaM (Option Expr) := do
+  unless (e.isAppOfArity ``Bind.bind 6 || e.isAppOfArity ``Pure.pure 4) && !(e.getArg! 0).isConstOf ``SolanaM do
+    return none
+  let some e' ← withReducibleAndInstances <| unfoldDefinition? e | return none
+  return if e'.getAppFn.isConst then some e' else none
+
+/-- One step towards the field of the structure that `e` takes. A reader also has a specification and its proof, and
+these are not to be brought to any form. -/
+def field? (defs : NameSet) (e : Expr) : MetaM (Option Expr) := do
+  let .const n _ := e.getAppFn | return none
+  let some info := (← getEnv).getProjectionFnInfo? n | return none
+  let args := e.getAppArgs
+  let some s := args[info.numParams]? | return none
+  if info.fromClass then return none
+  let s := s.consumeMData.headBeta
+  if let some c ← isConstructorApp? s then
+    let some field := s.getAppArgs[c.numParams + info.i]? | return none
+    return some (mkAppN field (args.extract (info.numParams + 1) args.size)).headBeta
+  let onwards (s' : Expr) : Expr := mkAppN e.getAppFn (args.set! info.numParams s'.headBeta)
+  if let some s' ← otherMonad? s then return some (onwards s')
+  let .const d us := s.getAppFn | return none
+  unless defs.contains d do return none
+  let some (.defnInfo d) := (← getEnv).find? d | return none
+  return some (onwards ((d.value.instantiateLevelParams d.levelParams us).beta s.getAppArgs))
+
+/-- Whether `e` is a structure with functions as fields, such as a `Query`: a description of what to do, of which only
+the fields that are asked for matter. The others can be large, such as its model without memory. -/
+def isDescription (e : Expr) : MetaM Bool := do
+  let .const n _ := e.getAppFn | return false
+  let env ← getEnv
+  let some info := env.find? n | return false
+  unless e.getAppNumArgs == info.type.getNumHeadForalls do return false
+  let .const s _ := info.type.getForallBody.getAppFn | return false
+  unless isStructure env s && !isClass env s do return false
+  let ctor := getStructureCtor env s
+  let rec anyFunction : Nat → Expr → Bool
+    | 0, .forallE _ t b _ => t.isForall || anyFunction 0 b
+    | k + 1, .forallE _ _ b _ => anyFunction k b
+    | _, _ => false
+  return anyFunction ctor.numParams ctor.type
+
 /-- Does not go below what is not decided yet: the arms of a match or `if` on an unknown value, and what
 follows an operation. The walk comes there with less left open. -/
-def stopEarly (whole : Bool) (e : Expr) : SimpM Simp.Step := do
+def stopEarly (defs : NameSet) (whole copies : Bool) (e : Expr) : SimpM Simp.Step := do
   let below (d : Expr) (put : Expr → MetaM Expr) (settled : Expr → MetaM Bool) : SimpM Simp.Step := do
     let r ← Simp.simp d
     let e' := (← put r.expr).headBeta
@@ -613,13 +749,16 @@ def stopEarly (whole : Bool) (e : Expr) : SimpM Simp.Step := do
   if let some (m, k) := bindParts? e then
     let r ← Simp.simp m
     let result ← bindAfter e m k r
-    let next ← head (fun e => return { expr := e }) result.expr
+    let next ← head (fun e => return { expr := e }) result.expr copies
     unless next.expr == result.expr do return .visit (← result.mkEqTrans next)
     unless whole do return .done result
     let k' ← Simp.simp k
     let f := result.expr.appFn!
     let rest : Simp.Result := { expr := .app f k'.expr, proof? := ← k'.proof?.mapM (mkCongrArg f ·) }
     return .done (← result.mkEqTrans rest)
+  if let some e' ← field? defs e then return .visit { expr := e' }
+  if ← isDescription e then return .done { expr := e }
+  if let some e' ← otherMonad? e then return .visit { expr := e' }
   if e.isAppOfArity ``Decidable.decide 2 then
     -- The instance can be about a constant that is unfolded by now, so the usual one is put in its place.
     let (p, i) := (e.getArg! 0, e.getArg! 1)
@@ -667,7 +806,7 @@ def stopEarly (whole : Bool) (e : Expr) : SimpM Simp.Step := do
   return .continue
 
 /-- `e` in the form in which it is compared, as far as it is reached, or all of it. -/
-def Env.normal (env : Env) (e : Expr) (whole := false) : MetaM Simp.Result := do
+def Env.normal (env : Env) (e : Expr) (whole := false) (copies := true) : MetaM Simp.Result := do
   let methods := Simp.mkDefaultMethodsCore env.simprocs
   let explicit (e : Expr) : Simp.Step → MetaM Simp.Step
     | .done r => return .done (← stated e r)
@@ -676,7 +815,7 @@ def Env.normal (env : Env) (e : Expr) (whole := false) : MetaM Simp.Result := do
     | step => return step
   let methods := { methods with post := fun e => do explicit e (← methods.post e) }
   let methods := { methods with pre := fun e => do
-    match ← explicit e (← stopEarly whole e) with
+    match ← explicit e (← stopEarly env.defs whole copies e) with
     | .continue none => explicit e (← methods.pre e)
     | .done r =>
       -- A rule may be about the whole, such as the theorem about a call whose result is dropped.
@@ -687,20 +826,51 @@ def Env.normal (env : Env) (e : Expr) (whole := false) : MetaM Simp.Result := do
     | step => return step }
   return (← Simp.main e env.rules {} methods).1
 
+/-- The most operations that `Env.inOrder` goes through. -/
+def maxOperations : Nat := 4096
+
+/-- The action `e` with every operation and condition in its form, one after the other. `Env.normal` goes a level
+deeper with every operation, and Lean limits the depth. What follows an `if` is not copied into its arms. -/
+partial def Env.inOrder (env : Env) (e : Expr) : StateT Nat MetaM Simp.Result := withCurrHeartbeats do
+  checkSystem "svm_same"
+  modify (· + 1)
+  if (← get) > maxOperations then throwError "svm_same: too many operations"
+  let r ← env.normal e (copies := false)
+  let e := r.expr
+  if let some (m, k) := bindParts? e then
+    let start ← if m.isAppOfArity ``ite 5 then do
+        let m' ← env.inOrder m
+        bindAfter e m k m'
+      else pure { expr := e }
+    let r ← r.mkEqTrans start
+    let e := r.expr
+    let .lam x α _ info := k | return r
+    withLocalDecl x info α fun x => do
+      let b ← env.inOrder (k.beta #[x])
+      let h ← mkExpectedTypeHint (← b.getProof) (← mkEq (k.beta #[x]) b.expr)
+      let h ← mkCongrArg e.appFn! (← mkFunExt (← mkLambdaFVars #[x] h))
+      r.mkEqTrans { expr := .app e.appFn! (← mkLambdaFVars #[x] b.expr), proof? := h }
+  else if e.isAppOfArity ``ite 5 && (e.getArg! 0).isAppOf ``SolanaM then
+    let a := e.getAppArgs
+    let x ← env.inOrder a[3]!
+    let y ← env.inOrder a[4]!
+    let proof ← app ``ite_arms #[none, a[1]!, a[2]!, a[3]!, x.expr, a[4]!, y.expr, ← x.getProof, ← y.getProof]
+    r.mkEqTrans { expr := ← app ``ite #[a[0]!, a[1]!, a[2]!, x.expr, y.expr], proof? := proof }
+  else return r
+
 def normal (e : Expr) : SameM Simp.Result := do (← read).normal e
 
 /-- The name of the equation for a value that a variable stands for. -/
 def valueName : Name := `value
 
-/-- `e` with a variable put for a value that is computed again. The value may be an `if` of which the branch is known
-by now, and then it is the value in that branch. -/
-def foldValues (e : Expr) : MetaM Simp.Result := do
-  let mut out : Simp.Result := { expr := e }
+/-- What the hypotheses about named values allow to replace, by what, and the proof that both are the same. -/
+def valueEquations : MetaM (Array (Expr × Expr × Expr)) := do
+  let mut out := #[]
   let mut known? := none
   for d in ← getLCtx do
     if d.userName.eraseMacroScopes == valueName then
-      let some (α, v, x) := (← instantiateMVars d.type).eq? | continue
-      let mut equations := #[(v, x, d.toExpr)]
+      let some (_, v, x) := (← instantiateMVars d.type).eq? | continue
+      out := out.push (v, x, d.toExpr)
       if (v.find? (·.isAppOf ``ite)).isSome then
         let known ← known?.getDM conditions
         known? := some known
@@ -708,26 +878,42 @@ def foldValues (e : Expr) : MetaM Simp.Result := do
         if r.expr != v then
           let h ← mkEqTrans (← mkEqSymm (← r.getProof)) d.toExpr
           -- A value that is a variable or a number itself stands for `x`, and not the other way round.
-          if r.expr.isFVar || r.expr.isAppOf ``OfNat.ofNat then
-            equations := equations.push (x, r.expr, ← mkEqSymm h)
-          else equations := equations.push (r.expr, x, h)
-      for (v, x, h) in equations do
-        if (out.expr.find? (· == v)).isNone then continue
-        let f ← withLocalDeclD `x α fun y => do
-          mkLambdaFVars #[y] (out.expr.replace fun t => if t == v then some y else none)
-        out ← out.mkEqTrans { expr := f.beta #[x], proof? := ← mkCongrArg f h }
+          if r.expr.isFVar || r.expr.isAppOf ``OfNat.ofNat then out := out.push (x, r.expr, ← mkEqSymm h)
+          else out := out.push (r.expr, x, h)
   return out
 
+/-- Replaces in `e` by these equations, one after the other. -/
+def replaceBy (equations : Array (Expr × Expr × Expr)) (e : Expr) : MetaM Simp.Result := do
+  let mut out : Simp.Result := { expr := e }
+  for (v, x, h) in equations do
+    if (out.expr.find? (· == v)).isNone then continue
+    let f ← withLocalDeclD `x (← inferType x) fun y => do
+      mkLambdaFVars #[y] (out.expr.replace fun t => if t == v then some y else none)
+    out ← out.mkEqTrans { expr := f.beta #[x], proof? := ← mkCongrArg f h }
+  return out
+
+/-- `e` with a variable put for a value that is computed again. The value may be an `if` of which the branch is known
+by now, and then it is the value in that branch. -/
+def foldValues (e : Expr) : MetaM Simp.Result := do replaceBy (← valueEquations) e
+
 /-- `r` in its form where `known` holds. What a known branch leaves can uncover another `if` that is known. -/
-def settle (known : Array Fact) (r : Expr) : SameM Simp.Result := do
+def Env.settle (env : Env) (known : Array Fact) (r : Expr) : MetaM Simp.Result := do
   let mut out ← takeBranches known r
   repeat
     let e := out.expr
-    out ← out.mkEqTrans (← normal e)
+    out ← out.mkEqTrans (← env.normal e)
     out ← out.mkEqTrans (← foldValues out.expr)
     out ← out.mkEqTrans (← takeBranches known out.expr)
     if out.expr == e then break
   return out
+
+def settle (known : Array Fact) (r : Expr) : SameM Simp.Result := do (← read).settle known r
+
+/-- All of `r` in its form where `known` holds. -/
+def settleAll (known : Array Fact) (r : Expr) : SameM Simp.Result := do
+  let r ← settle known r
+  let r ← r.mkEqTrans (← ((← read).inOrder r.expr).run 0).1
+  r.mkEqTrans (← settle known r.expr)
 
 /-- `l` with the block `d` unfolded that it is, or that stands before its first bind. -/
 def unfoldCalled (d : ConstantInfo) (l : Expr) : SameM Simp.Result := do
@@ -760,11 +946,75 @@ def settledConditions : SameM (Array Fact) := do
     let c ← settle plain f.cond
     return { f with cond := c.expr, proof := ← mkEqTrans (← mkEqSymm (← c.getProof)) f.proof })
 
-/-- Two values that are the same up to how they are written. -/
-partial def same (g : MVarId) : SameM Unit := g.withContext do
+/-- What a fact about two words or bytes says about numbers. -/
+def orderFact? (f : Fact) : MetaM (Option Expr) := do
+  let rules? := match f.cond.getAppFnArgs with
+    | (``LE.le, #[t, _, _, _]) => some (t, ``UInt64.le_iff_toNat_le, ``UInt8.le_iff_toNat_le)
+    | (``LT.lt, #[t, _, _, _]) => some (t, ``UInt64.lt_iff_toNat_lt, ``UInt8.lt_iff_toNat_lt)
+    | (``Eq, #[t, _, _]) => some (t, ``UInt64.toNat_inj, ``UInt8.toNat_inj)
+    | _ => none
+  let some (t, wide, narrow) := rules? | return none
+  let some rule := if t.isConstOf ``UInt64 then some wide else if t.isConstOf ``UInt8 then some narrow else none
+    | return none
+  let h ← if f.holds then mkOfEqTrue f.proof else mkOfEqFalse f.proof
+  let rule ← mkConstWithFreshMVarLevels rule
+  let (xs, _, type) ← forallMetaTelescope (← inferType rule)
+  let some (a, b) := type.iff? | return none
+  -- For the equation the numbers are on the left.
+  let (c, up) := if rule.isConstOf ``UInt64.toNat_inj || rule.isConstOf ``UInt8.toNat_inj then (b, true) else (a, false)
+  unless ← isDefEq c f.cond do return none
+  let iff ← instantiateMVars (mkAppN rule xs)
+  let iff ← if up then mkAppM ``Iff.symm #[iff] else pure iff
+  let h ← if f.holds then mkAppM ``Iff.mp #[iff, h] else mkAppM ``Iff.mp #[← mkAppM ``not_congr #[iff], h]
+  -- The number of a constant is that constant.
+  let number (e : Expr) : Option Expr := do
+    guard (e.isAppOfArity ``UInt64.toNat 1 || e.isAppOfArity ``UInt8.toNat 1)
+    guard (e.appArg!.isAppOfArity ``OfNat.ofNat 3)
+    return mkNatLit (← (e.appArg!.getArg! 1).rawNatLit?)
+  return some (← mkExpectedTypeHint h ((← instantiateMVars (← inferType h)).replace number))
+
+/-- Closes a goal that cannot be reached, as what is known there contradicts itself. The conditions of an `if` that a
+join point left behind can do that, by one of their branches. Otherwise the two sides differ. -/
+partial def closeOrFail (g : MVarId) (splits := 4) : SameM Unit := g.withContext do
+  let values := (← getLCtx).decls.toList.filterMap fun d? => d?.bind fun d =>
+    if d.userName.eraseMacroScopes == valueName then some d.fvarId else none
+  if let some h := values.getLast? then return ← closeOrFail (← subst g h) splits
+  let known ← settledConditions
+  let close (wrong : Expr) : SameM Unit := do g.assign (← mkFalseElim (← g.getType) wrong)
+  for f in known do
+    -- `f.proof : f.cond = True` or `= False`.
+    if f.cond.isFalse && f.holds then return ← close (← mkOfEqTrue f.proof)
+    if f.cond.isTrue && !f.holds then return ← close (mkApp (← mkOfEqFalse f.proof) (mkConst ``True.intro))
+    if let some f' := known.find? fun f' => f'.cond == f.cond && !f'.holds && f.holds then
+      return ← close (mkApp (← mkOfEqFalse f'.proof) (← mkOfEqTrue f.proof))
+  let inner := known.findSome? fun f => f.cond.find? fun e => e.isAppOfArity ``ite 5 &&
+    !(e.getArg! 1).hasLooseBVars && ((e.getArg! 1).find? (·.isAppOf ``ite)).isNone
+  if let some i := inner then
+    if splits > 0 then
+      let c := i.getArg! 1
+      let branch (c : Expr) : SameM Expr := withLocalDeclD `hc c fun h => do
+        let m ← mkFreshExprSyntheticOpaqueMVar (← g.getType)
+        closeOrFail m.mvarId! (splits - 1)
+        mkLambdaFVars #[h] m
+      let yes ← branch c
+      let no ← branch (mkNot c)
+      return ← g.assign (← mkAppOptM ``Decidable.byCases #[c, none, i.getArg! 2, yes, no])
+  let facts ← known.filterMapM fun f => (orderFact? f : MetaM _)
+  let m ← mkFreshExprSyntheticOpaqueMVar (mkConst ``False)
+  let closed ← tryCatchRuntimeEx (do Omega.omega facts.toList m.mvarId! {}; return true) fun _ => return false
+  unless closed do throwTacticEx `svm_same g "values differ"
+  close m
+
+/-- Two values that are the same up to how they are written. With `asWritten` only what can be seen at once counts: the
+operands of a value with an `if` are compared so, since a split on it can concern all of them. -/
+partial def same (g : MVarId) (asWritten := false) : SameM Unit := g.withContext do
   let (l, r) ← sides g
   if ← withReducible <| isDefEq l r then g.assign (← mkEqRefl l); return
   let fallback : SameM Unit := do
+    if asWritten then throwTacticEx `svm_same g "values differ"
+    -- One side has failed already: that is right only if this cannot happen.
+    if l.isAppOf ``SolanaM.fail && (bindParts? r).isSome || r.isAppOf ``SolanaM.fail && (bindParts? l).isSome then
+      return ← closeOrFail g
     if ← withTransparency .instances <| isDefEq l r then g.assign (← mkEqRefl l); return
     -- The source may have computed again what a variable stands for.
     let values := (← getLCtx).decls.toList.filterMap fun d? => d?.bind fun d =>
@@ -776,28 +1026,31 @@ partial def same (g : MVarId) : SameM Unit := g.withContext do
         let (l, r) ← sides g
         let known ← settledConditions
         same (← change g (← takeBranches known l) (← settle known r))
-    -- The body of a loop. For a word this could compute without end.
-    if (← inferType l).isForall then
+    -- The body of a loop. For a word or a store this could compute without end.
+    if l.isLambda || r.isLambda then
       if ← isDefEq l r then g.assign (← mkEqRefl l); return
-    let todo ← try Tactic.run g do evalTactic (← `(tactic| first
+    -- In a large context this can take all there is, while the split below is quick: it gets a small part.
+    let saved ← show TacticM _ from saveState
+    let small (x : SameM (List MVarId)) : SameM (List MVarId) :=
+      withTheReader Core.Context (fun c => { c with maxHeartbeats := c.maxHeartbeats / 20 }) (withCurrHeartbeats x)
+    let todo ← tryCatchRuntimeEx (small (Tactic.run g do evalTactic (← `(tactic| first
       | (split <;> simp_all; done)
       | (simp_all; done)
-      | (rw [Bool.eq_iff_iff]; simp_all; done)))
-      catch _ => pure [g]
+      | (rw [Bool.eq_iff_iff]; simp_all; done)))))
+      fun _ => do show TacticM _ from saved.restore; return [g]
     if todo.isEmpty then return
     -- A condition can stand inside a value on one side and around it on the other, or in what is known.
     let inner (e : Expr) := e.find? fun e => e.isAppOfArity ``ite 5 && !(e.getArg! 1).hasLooseBVars &&
       ((e.getArg! 1).find? (·.isAppOf ``ite)).isNone
-    let some i := inner (← mkEq l r) | throwTacticEx `svm_same g "values differ"
+    let some i := inner (← mkEq l r) | closeOrFail g
     let c := i.getArg! 1
     let branch (positive : Bool) : SameM Expr := withLocalDeclD `hc (if positive then c else mkNot c) fun h => do
       let known ← settledConditions
       let l' ← settle known l
       let r' ← settle known r
-      -- Every split has to take an `if` away.
-      if l'.expr == l && r'.expr == r then throwTacticEx `svm_same g "values differ"
       let m ← mkFreshExprSyntheticOpaqueMVar (← mkEq l r)
-      same (← change m.mvarId! l' r')
+      -- Every split has to take an `if` away.
+      if l'.expr == l && r'.expr == r then closeOrFail m.mvarId! else same (← change m.mvarId! l' r')
       mkLambdaFVars #[h] m
     let h1 ← branch true
     let h0 ← branch false
@@ -817,12 +1070,36 @@ partial def same (g : MVarId) : SameM Unit := g.withContext do
           proof? := some (← mkCongr (← proof?.getDM (mkEqRefl f)) h)
         f := .app f a
       let some proof := proof? | throwError "the same arguments"
-      for g in goals do same g
+      let branches (e : Expr) : Bool := (e.find? (·.isAppOf ``ite)).isSome
+      let asWritten := asWritten || (!l.isAppOf ``ite && (branches l || branches r))
+      for g in goals do same g asWritten
       g.assign proof
     catch _ =>
       show TacticM _ from saved.restore
       fallback
   else fallback
+
+/-- The source `r` has an `if` on a condition that a named value tests too, and what is known about the value rules one
+of the branches out: `if a < b then 0 else a - b` is more than `m` only in the second. This has to be used at the jump,
+as afterwards the value may no longer be known. Returns the goal with the condition decided. -/
+def withoutImpossible? (g : MVarId) (r : Expr) : SameM (Option MVarId) := g.withContext do
+  unless r.isAppOfArity ``ite 5 do return none
+  let c := r.getArg! 1
+  unless (← getLCtx).any fun d => d.userName.eraseMacroScopes == valueName && (d.type.find? (· == c)).isSome do
+    return none
+  for positive in [true, false] do
+    let wrong? ← withLocalDeclD `hc (if positive then c else mkNot c) fun h => do
+      let m ← mkFreshExprSyntheticOpaqueMVar (← g.getType)
+      let closed ← tryCatchRuntimeEx (do closeOrFail m.mvarId! 0; return true) fun _ => return false
+      if closed then return some (← mkLambdaFVars #[h] (← instantiateMVars m)) else return none
+    let some wrong := wrong? | continue
+    let (other, m) ← withLocalDeclD `hc (if positive then mkNot c else c) fun h => do
+      let m ← mkFreshExprSyntheticOpaqueMVar (← g.getType)
+      return (← mkLambdaFVars #[h] m, m.mvarId!)
+    let (yes, no) := if positive then (wrong, other) else (other, wrong)
+    g.assign (← mkAppOptM ``Decidable.byCases #[c, none, r.getArg! 2, yes, no])
+    return some m
+  return none
 
 /-- `g` with variables for the values that the block is called with and that the source has as well, in what is
 known too. Such a value can be large, and it is only passed on. -/
@@ -863,7 +1140,7 @@ partial def decideBy (c inst : Expr) (g : MVarId) : SameM Unit := g.withContext 
     withLocalDeclD `hc (if positive then c else mkNot c) fun h => do
       let facts := #[← factOf c h positive]
       let m ← mkFreshExprSyntheticOpaqueMVar (← mkEq l r)
-      walk (← change m.mvarId! (← takeBranches facts l) (← takeBranches facts r))
+      walk (← change m.mvarId! (← takeBranches facts l) (← takeFirst facts r))
       mkLambdaFVars #[h] m
   let h1 ← branch true
   let h0 ← branch false
@@ -899,13 +1176,19 @@ partial def walk (g : MVarId) : SameM Unit := do
           return ← decideBy c (← synthInstance (mkApp (mkConst ``Decidable) c)) g
         else if (← inferType a).isProp then
           let inst := jump.getArg! (k + 1)
-          let decided? ← known.findM? fun f => withReducible <| isDefEq f.cond a
+          -- What is known is about the condition in its form.
+          let r ← normal a
+          let same ← mkExpectedTypeHint (← r.getProof) (← mkEq a r.expr)
+          let c := r.expr
+          let mut decided? : Option Fact := none
           -- It can hold by itself, such as `0 ≤ x`: the compiled code may test that too.
-          let decided? : Option Fact ← if decided?.isSome then pure decided? else do
-            let r ← normal a
-            if !r.expr.isTrue && !r.expr.isFalse then pure none else
-              pure (some ⟨a, r.expr.isTrue, ← mkExpectedTypeHint (← r.getProof) (← mkEq a r.expr)⟩)
-          let some f := decided? | return ← decideBy a inst g
+          if c.isTrue || c.isFalse then decided? := some ⟨a, c.isTrue, same⟩
+          else if let some f ← known.findM? fun f => withReducible <| isDefEq f.cond c then
+            let h ← mkExpectedTypeHint f.proof (← mkEq c (mkConst (if f.holds then ``True else ``False)))
+            decided? := some ⟨a, f.holds, ← mkEqTrans same h⟩
+          let some f := decided? | do
+            let i ← if c == a then pure inst else synthInstance (mkApp (mkConst ``Decidable) c)
+            return ← decideBy c i g
           let args := jump.getAppArgs
           let F ← withLocalDeclD `p (mkSort 0) fun p => withLocalDecl `i .instImplicit (mkApp (mkConst ``Decidable) p)
             fun i => mkLambdaFVars #[p, i] (onto (mkAppN jump.getAppFn (args.set! k p |>.set! (k + 1) i)))
@@ -918,10 +1201,11 @@ partial def walk (g : MVarId) : SameM Unit := do
           return ← walk (← change g { expr := l', proof? := proof } { expr := (← sides g).2 })
       let r := (← sides g).2
       let r' ← settle known r
-      let g ← change g { expr := l } (← r'.mkEqTrans (← foldValues r'.expr))
+      if let some g ← withoutImpossible? g r'.expr then return ← walk g
+      let jump : Jump := ⟨g, known, ← r'.mkEqTrans (← foldValues r'.expr)⟩
       modify fun s => { s with jumps := match s.jumps.findIdx? fun (n', flags', _) => n' == n && flags' == flags with
-        | some i => s.jumps.modify i fun (n, flags, gs) => (n, flags, gs.push g)
-        | none => s.jumps.push (n, flags, #[g]) }
+        | some i => s.jumps.modify i fun (n, flags, js) => (n, flags, js.push jump)
+        | none => s.jumps.push (n, flags, #[jump]) }
       return
     if env.blocks.contains n then
       let g ← asLemma g
@@ -939,7 +1223,7 @@ partial def walk (g : MVarId) : SameM Unit := do
       let c' := if positive then c else mkNot c
       withLocalDeclD `hc c' fun h => do
         let facts := #[← factOf c h positive]
-        let r' ← takeBranches facts r
+        let r' ← takeFirst facts r
         let l' ← takeBranches facts l
         let m ← mkFreshExprSyntheticOpaqueMVar (← mkEq l r)
         walk (← change m.mvarId! l' r')
@@ -956,7 +1240,7 @@ partial def walk (g : MVarId) : SameM Unit := do
       a[3]! a[4]!
   if r.isAppOfArity ``ite 5 then
     -- The condition may be known, or the compiler merged the branches.
-    let r' ← takeBranches (← conditions) r
+    let r' ← takeFirst (← conditions) r
     -- What stands in the known branch is not in its form yet.
     unless r'.expr == r do return ← walk (← change g { expr := l } r')
     decideBy (r.getArg! 1) (r.getArg! 2) g
@@ -1120,6 +1404,11 @@ partial def Paths.of (common : FVarId → Bool) (known : Array (Array (Expr × E
     return .cond c inst sides (← Paths.of common known (on true)) (← Paths.of common known (on false))
   return .same jumps
 
+/-- The conditions of the paths: for each jump below whether the condition holds there, with the proof. -/
+partial def Paths.conditions : Paths → Array (Expr × Array (Nat × Bool × Expr))
+  | .same _ => #[]
+  | .cond c _ sides yes no => #[(c, sides)] ++ yes.conditions ++ no.conditions
+
 /-- The values `es` of the jumps as one value, with the proof that it is `es[i]` for each jump `i` below. -/
 partial def Paths.value (goals : Array MVarId) (common : FVarId → Bool) (es : Array Expr) :
     Paths → OptionT MetaM (Expr × Array (Nat × Expr))
@@ -1132,17 +1421,45 @@ partial def Paths.value (goals : Array MVarId) (common : FVarId → Bool) (es : 
     let (b, bs) ← no.value goals common es
     if a == b then return (a, as ++ bs)
     let α ← inferType a
+    guard ((← inferType b) == α)
     let e ← mkAppOptM ``ite #[α, c, inst, a, b]
     let proofs ← sides.mapM fun (i, side, h) => goals[i]!.withContext do
       let some (_, below) := (if side then as else bs).find? (·.1 == i) | throwError "a jump without a value"
-      let here ← mkAppOptM (if side then ``if_pos else ``if_neg) #[c, inst, h, α, a, b]
+      let here ← mkAppOptM (if side then ``ite_eq_left else ``ite_eq_right) #[c, inst, h, α, a, b]
       return (i, ← mkEqTrans here below)
     return (e, proofs)
+
+/-- One of the values `es` that is that of every jump by what is known there: `if c then a else b` where another jump
+has `b` and knows that `c` is false, or a variable that stands for that. For each jump the proof. -/
+def valueOfOne? (env : Env) (goals : Array MVarId) (common : FVarId → Bool) (es : Array Expr) :
+    MetaM (Option (Expr × Array Expr)) := do
+  for e in es do
+    unless (e.isAppOf ``ite || e.isFVar) && !mentions (!common ·) e do continue
+    let proofs ← (goals.zip es).mapM fun (g, e') => g.withContext do
+      if e == e' then return some (← mkEqRefl e)
+      let r ← env.settle (← conditions) e
+      if r.expr == e' then return some (← mkExpectedTypeHint (← r.getProof) (← mkEq e e')) else return none
+    if proofs.all (·.isSome) then return some (e, proofs.filterMap id)
+  return none
+
+/-- The values `es` of the jumps as one term in the value `y` that the jumps pass as `ms`: `a`, `a` and `a + b` where
+they pass `0`, `0` and `b` are `a + y`. For each jump the proof that the term is its value there. -/
+def writtenWith? (normal : Expr → MetaM Simp.Result) (goals : Array MVarId) (common : FVarId → Bool)
+    (es ms : Array Expr) (y : Expr) : MetaM (Option (Expr × Array Expr)) := do
+  for e in es, m in ms do
+    if m.isAppOf ``OfNat.ofNat || (e.find? (· == m)).isNone then continue
+    let put (z : Expr) : Expr := e.replace fun t => if t == m then some z else none
+    if mentions (!common ·) (put y) then continue
+    let proofs ← (goals.zip (es.zip ms)).mapM fun (g, e', m') => g.withContext do
+      let r ← normal (put m')
+      if r.expr == e' then return some (← mkExpectedTypeHint (← r.getProof) (← mkEq (put m') e')) else return none
+    if proofs.all (·.isSome) then return some (put y, proofs.filterMap id)
+  return none
 
 /-- States what the jumps `goals` have in common and proves them with it. What all of them know is assumed:
 the source may still have an `if` on it. Returns the statement, or nothing if it can hardly hold because a
 value that differs is only in the source, or the source has used what is known about it. -/
-def merge? (blocks : NameSet) (goals : Array MVarId) : MetaM (Option MVarId) := do
+def merge? (env : Env) (goals : Array MVarId) : MetaM (Option MVarId) := do
   let ctxs ← goals.mapM fun g => return (← g.getDecl).lctx
   let common (x : FVarId) : Bool := ctxs.all (·.contains x)
   let types ← goals.mapM fun g => do instantiateMVars (← g.getType)
@@ -1184,6 +1501,14 @@ def merge? (blocks : NameSet) (goals : Array MVarId) : MetaM (Option MVarId) := 
         let α ← inferType x
         if (l.find? (· == x)).isSome || (r.find? (· == x)).isNone || !(← isValue α) then
           kept := kept.push (es, x)
+        else if let some (e, proofs) ← valueOfOne? env goals common es then
+          body := body.replace fun t => if t == x then some e else none
+          chosen := chosen.push (es, x, e, proofs)
+        else if let some (e, proofs) ← vars.findSomeM? fun (ms, y) => do
+            if (l.find? (· == y)).isNone || !(← isDefEq (← inferType y) α) then return none
+            writtenWith? env.normal goals common es ms y then
+          body := body.replace fun t => if t == x then some e else none
+          chosen := chosen.push (es, x, e, proofs)
         else match ← (paths.value goals common es).run with
           | some (e, proofs) =>
             body := body.replace fun t => if t == x then some e else none
@@ -1198,7 +1523,7 @@ def merge? (blocks : NameSet) (goals : Array MVarId) : MetaM (Option MVarId) := 
         let decided := (es.zip known).any fun (e, facts) => !e.hasFVar || facts.any fun f => (f.1.find? (· == e)).isSome
         let jump := (bindParts? l).elim l (·.1)
         let args := jump.getAppArgs
-        let tested := (testsOf (← getEnv) blocks jump.getAppFn.constName! (args.map constant?)).run' {} |>.run
+        let tested := (testsOf (← getEnv) env.blocks jump.getAppFn.constName! (args.map constant?)).run' {} |>.run
         let decided := decided && tested.any fun i => ((args[i]?.getD l).find? (· == x)).isSome
         if (r.find? (· == x)).isSome || decided then
           for g in goals, e in es do g.withContext do
@@ -1213,13 +1538,47 @@ def merge? (blocks : NameSet) (goals : Array MVarId) : MetaM (Option MVarId) := 
         let t := p.replace fun e => (vars.find? (·.2 == e)).map (·.1[i + 1]!)
         (facts.find? (·.1 == t)).map (·.2.1)
       if proofs.all (·.isSome) then assumed := assumed.push (p, #[h] ++ proofs.filterMap id, n)
-    -- What both have: the source can still have the `if` that chose the value.
+    -- What both have: the source can still have the `if` that chose the value. A variable that only one jump knows
+    -- can stand for a value there, and then it is that value.
+    let standsFor (g : MVarId) (e : Expr) : MetaM (Expr × Option Expr) := g.withContext do
+      unless e.isFVar && !common e.fvarId! do return (e, none)
+      for d in ← getLCtx do
+        if d.userName.eraseMacroScopes == valueName then
+          if let some (_, v, x) := (← instantiateMVars d.type).eq? then
+            if x == e then return (v, some d.toExpr)
+      return (e, none)
     for (es, x) in vars do
       unless ← isValue (← inferType x) do continue
-      if let some (e, proofs) ← (paths.value goals common es).run then
+      let stood ← (goals.zip es).mapM fun (g, e) => standsFor g e
+      if let some (e, proofs) ← (paths.value goals common (stood.map (·.1))).run then
         if e.isAppOf ``ite then
-          assumed := assumed.push (← mkEq e x, (List.range goals.size).toArray.map fun i =>
-            ((proofs.find? (·.1 == i)).map (·.2)).getD e, valueName)
+          let proofs ← (goals.zip stood).mapIdxM fun i (g, _, h?) => g.withContext do
+            let p := ((proofs.find? (·.1 == i)).map (·.2)).getD e
+            match h? with
+            | some h => mkEqTrans p h
+            | none => pure p
+          assumed := assumed.push (← mkEq e x, proofs, valueName)
+    -- A condition that decides the source may be known by its consequences later: `a ≠ 0` where the jumps with `a = 0`
+    -- know `b`, and `b` turns out to be false.
+    for (c, sides) in paths.conditions do
+      unless sides.size == goals.size && (body.find? fun e => e.isAppOf ``ite && e.getArg! 1 == c).isSome do continue
+      for side in [true, false] do
+        let there := (sides.filter (·.2.1 == side)).map (·.1)
+        let a := if side then c else mkNot c
+        for (p, _, n) in known[there[0]!]! do
+          if n == valueName || n == impliedName || p == a || p.hasExprMVar || mentions (!common ·) p then continue
+          if assumed.any (·.1 == p) then continue
+          let proofs ← sides.mapM fun (i, here, h) => goals[i]!.withContext do
+            if here == side then
+              let some (_, h, _) := known[i]!.find? (·.1 == p) | return none
+              return some (i, .lam `h a h .default)
+            withLocalDeclD `h a fun h' => do
+              let wrong := if side then mkApp h h' else mkApp h' h
+              return some (i, ← mkLambdaFVars #[h'] (← mkFalseElim p wrong))
+          unless proofs.all (·.isSome) do continue
+          let proofs := proofs.filterMap id
+          let ordered := (List.range goals.size).toArray.filterMap fun i => (proofs.find? (·.1 == i)).map (·.2)
+          assumed := assumed.push (← mkArrow a p, ordered, impliedName)
     let whole := assumed.foldr (fun (p, _, n) b => .forallE n p b .default) body
     let statement ← instantiateMVars (← mkForallFVars xs whole)
     let mut lctx := ctxs[0]!
@@ -1231,7 +1590,8 @@ def merge? (blocks : NameSet) (goals : Array MVarId) : MetaM (Option MVarId) := 
       g.withContext do
         let mut proof := mkAppN m (vars.map (·.1[i]!) ++ assumed.map (·.2.1[i]!))
         -- The statement has an `if` where this jump has one of its sides.
-        let mut now := chosen.map (·.2.2.1)
+        let mut now := chosen.map fun (_, _, e, _) => e.replace fun t =>
+          if t.isMVar then (vars.find? (·.2 == t)).map (·.1[i]!) else none
         for (es, _, _, proofs) in chosen, k in [0:chosen.size] do
           let f ← withLocalDeclD `y (← inferType es[i]!) fun y => do
             let values := now.set! k y
@@ -1243,6 +1603,150 @@ def merge? (blocks : NameSet) (goals : Array MVarId) : MetaM (Option MVarId) := 
           now := now.set! k es[i]!
         g.assign (← mkExpectedTypeHint proof (← g.getType))
     return some m.mvarId!
+
+/-- Whether the source of the jump `j` can be written for the jump `j'` by its arguments: no variable that both know is
+passed as another value. The source can have that one for its own sake. -/
+def passesOwn (j j' : Jump) (as as' : Array Expr) : MetaM Bool := do
+  let both := (← j'.goal.getDecl).lctx
+  let own := (← j.goal.getDecl).lctx
+  return (as.zip as').all fun (a, a') => a == a' || !(a.isFVar && own.contains a.fvarId! && both.contains a.fvarId!)
+
+/-- The source of the jump `j` as that of `general` with the arguments of `j`. The jump `j` can know more about them,
+such as a constant, and then its own source has lost what is decided by it. -/
+def asInstance? (general j : Jump) : SameM (Option Simp.Result) := do
+  let (l₀, r₀) ← sides general.goal
+  let (l, r) ← sides j.goal
+  let args (l : Expr) : Array Expr := ((bindParts? l).elim l (·.1)).getAppArgs
+  let (as₀, as) := (args l₀, args l)
+  unless as₀.size == as.size && (← passesOwn general j as₀ as) do return none
+  let differ := (as₀.zip as).filter fun (a₀, a) => a₀ != a && a₀.hasFVar && !a₀.isAppOf ``Decidable
+  let r' := r₀.replace fun e => (differ.find? (·.1 == e)).map (·.2)
+  j.goal.withContext do
+    let ctx ← getLCtx
+    if mentions (!ctx.contains ·) r' then return none
+    if r' == r then return some { expr := r' }
+    let mine ← j.source.mkEqTrans (← settleAll j.known j.source.expr)
+    let other ← settleAll j.known r'
+    unless mine.expr == other.expr do return none
+    return some { expr := r', proof? := ← mkEqTrans (← mine.getProof) (← mkEqSymm (← other.getProof)) }
+
+/-- The arguments of the block that a jump goes to. -/
+def Jump.args (j : Jump) : MetaM (Array Expr) := do
+  let l := (← sides j.goal).1
+  return ((bindParts? l).elim l (·.1)).getAppArgs
+
+/-- `e`, written with the arguments `as` of a jump, with the arguments `as'` of another. -/
+def withArgs (as as' : Array Expr) (e : Expr) : Expr :=
+  let differ := (as.zip as').filter fun (a, a') => a != a' && a.hasFVar && !a.isAppOf ``Decidable
+  e.replace fun t => (differ.find? (·.1 == t)).map (·.2)
+
+/-- The jump `g` with all that is known there. -/
+def jumpOf (g : MVarId) : SameM Jump := g.withContext do
+  let known ← conditions
+  return ⟨g, known, ← settle known (← sides g).2⟩
+
+/-- A condition on the arguments that is known at every jump, and is true at some and false at others. For each jump
+the condition with its arguments, and what is known about it. -/
+def tellsApart? (jumps : Array Jump) : SameM (Option (Array Fact)) := do
+  let args ← jumps.mapM fun j => j.goal.withContext j.args
+  for base in jumps, as in args do
+    for fact in base.known do
+      unless as.any fun a => a.hasFVar && (fact.cond.find? (· == a)).isSome do continue
+      let facts ← (jumps.zip args).mapM fun (j, as') => j.goal.withContext do
+        let c := withArgs as as' fact.cond
+        let ctx ← getLCtx
+        if mentions (!ctx.contains ·) c then return none
+        if let some f := j.known.find? (·.cond == c) then return some f
+        let r ← normal c
+        if r.expr.isTrue then return some ⟨c, true, ← r.getProof⟩
+        if r.expr.isFalse then return some ⟨c, false, ← r.getProof⟩
+        return none
+      if facts.all (·.isSome) then
+        let facts := facts.filterMap id
+        if facts.any (·.holds) && facts.any (!·.holds) then return some facts
+  return none
+
+/-- The sources of two jumps, of which `yes` knows a condition and `no` the opposite, as one `if` on it. -/
+def asBranches? (yes no : Jump) (c c' : Fact) : SameM (Option (Simp.Result × Simp.Result)) := do
+  let as ← yes.goal.withContext yes.args
+  let as' ← no.goal.withContext no.args
+  unless (← passesOwn yes no as as') && (← passesOwn no yes as' as) do return none
+  let (r, r') := (yes.source.expr, no.source.expr)
+  let one (j : Jump) (f : Fact) (x y : Expr) : SameM (Option Simp.Result) := j.goal.withContext do
+    let ctx ← getLCtx
+    if mentions (!ctx.contains ·) x || mentions (!ctx.contains ·) y then return none
+    let some inst ← synthInstance? (mkApp (mkConst ``Decidable) f.cond) | return none
+    let α ← inferType x
+    let rule := if f.holds then ``ite_known_true else ``ite_known_false
+    let h ← app rule #[α, f.cond, inst, x, y, f.proof]
+    return some (← j.source.mkEqTrans { expr := ← app ``ite #[α, f.cond, inst, x, y], proof? := ← mkEqSymm h })
+  let some a ← one yes c r (withArgs as' as r') | return none
+  let some b ← one no c' (withArgs as as' r) r' | return none
+  return some (a, b)
+
+/-- A named value that is the same variable or number at every jump. The source has it already, and the jumps pass it
+instead of the name: afterwards it may no longer be known. -/
+def withPlainValues (jumps : Array Jump) : MetaM (Array Jump) := do
+  let plain ← jumps.mapM fun j => j.goal.withContext do return (← valueEquations).filter (·.1.isFVar)
+  let all := ((plain[0]?).getD #[]).filter fun (x, v, _) => plain.all (·.any fun (x', v', _) => x == x' && v == v')
+  if all.isEmpty then return jumps
+  (jumps.zip plain).mapM fun (j, own) => j.goal.withContext do
+    let (l, r) ← sides j.goal
+    let l' ← replaceBy (own.filter fun (x, _, _) => all.any (·.1 == x)) l
+    return { j with goal := ← change j.goal l' { expr := r } }
+
+/-- The jumps to a join point as few statements that they follow from, one if possible. -/
+partial def join (jumps : Array Jump) : SameM (Array MVarId) := do
+  let jumps ← withPlainValues jumps
+  -- A jump stays as it is until it is clear with which source it is joined.
+  let withSource (js : Array Jump) (rewrite : Jump → SameM Simp.Result) : SameM (Array (MVarId × Simp.Result)) :=
+    js.mapM fun j => j.goal.withContext do
+      let r ← rewrite j
+      let m ← mkFreshExprSyntheticOpaqueMVar (← mkEq (← sides j.goal).1 r.expr) (← j.goal.getTag)
+      return (m.mvarId!, r)
+  let joined? (js : Array Jump) (rewrite : Jump → SameM Simp.Result) : SameM (Option (Array MVarId)) := do
+    let goals ← withSource js rewrite
+    let some g ← merge? (← read) (goals.map (·.1)) | return none
+    for j in js, (m, r) in goals do j.goal.withContext do
+      j.goal.assign (← match r.proof? with
+        | some h => do mkEqTrans (.mvar m) (← mkEqSymm h)
+        | none => pure (.mvar m))
+    return some #[g]
+  if let some gs ← joined? jumps fun j => return j.source then return gs
+  if jumps.size < 2 then return jumps.map (·.goal)
+  -- One of the sources may be further along.
+  if let some gs ← joined? jumps fun j => do j.source.mkEqTrans (← normal j.source.expr) then return gs
+  -- What only some of the jumps know can have made the sources different.
+  let shared := ((jumps[0]?.map (·.known)).getD #[]).filter fun f => jumps.all fun j =>
+    j.known.any fun f' => f'.cond == f.cond && f'.holds == f.holds
+  if shared.size < jumps.foldl (fun n j => max n j.known.size) 0 then
+    if let some gs ← joined? jumps fun j => do
+      settle (j.known.filter fun f => shared.any (·.cond == f.cond)) (← sides j.goal).2 then return gs
+  -- One of them can be a special case of another.
+  let sizes ← jumps.mapM fun j => j.goal.withContext do return (← (← sides j.goal).2.numObjs)
+  for (general, _) in (jumps.zip sizes).qsort (·.2 > ·.2) |>.toList.take 3 do
+    let rewritten ← tryCatchRuntimeEx (jumps.mapM fun j => withCurrHeartbeats (asInstance? general j))
+      fun _ => return #[none]
+    if rewritten.all (·.isSome) then
+      if let some gs ← joined? jumps fun j => do
+        let i := (jumps.findIdx? (·.goal == j.goal)).getD 0
+        return (rewritten[i]?.join).getD j.source then return gs
+  -- Some can be in one branch of the source, and some in the other.
+  if let some facts ← tellsApart? jumps then
+    let side (holds : Bool) : SameM (Array MVarId) := withCurrHeartbeats do
+      let gs ← join ((jumps.zip facts).filterMap fun (j, f) => if f.holds == holds then some j else none)
+      gs.mapM fun g => return (← g.intros).2
+    let gs := (← side true) ++ (← side false)
+    if h : gs.size = 2 then
+      let yes ← jumpOf gs[0]
+      let no ← jumpOf gs[1]
+      if let some facts ← tellsApart? #[yes, no] then
+        if h : facts.size = 2 then
+          if facts[0].holds then
+            if let some (a, b) ← asBranches? yes no facts[0] facts[1] then
+              if let some gs ← joined? #[yes, no] fun j => return if j.goal == yes.goal then a else b then return gs
+    return gs
+  return jumps.map (·.goal)
 
 end Same
 
@@ -1263,14 +1767,19 @@ partial def sourceDefs (env : Environment) (kept : NameSet) (e : Expr) : Array N
       !isInstanceCore env n && !Meta.recExt.isTagged env n && match env.find? n with
       | some (.defnInfo d) => !d.type.getForallBody.isSort
       | _ => false
+  let isMonad (n : Name) : Bool := !fromLean n && isInstanceCore env n && n != ``SolanaM.instMonad &&
+    ((env.find? n).any (·.type.getForallBody.isAppOf ``Monad))
+  -- The operations of a monad stand in its instance.
+  let reached (e : Expr) : List Name := e.getUsedConstants.toList.flatMap fun n =>
+    if isMonad n then (((env.find? n).bind (·.value?)).map (·.getUsedConstants.toList.filter wanted)).getD []
+    else if wanted n then [n] else []
   let rec go (todo : List Name) (found : Array Name) : Array Name :=
     match todo with
     | [] => found
     | n :: rest =>
       if found.contains n then go rest found
-      else go ((((env.find? n).bind (·.value?)).map (·.getUsedConstants.toList.filter wanted)).getD [] ++ rest)
-        (found.push n)
-  go (e.getUsedConstants.toList.filter wanted) #[]
+      else go ((((env.find? n).bind (·.value?)).map reached).getD [] ++ rest) (found.push n)
+  go (reached e) #[]
 
 /-- `svm_same [blocks] [sources] [copies]`: the blocks of the generated function, the function itself first,
 the theorems that compare the functions it calls with their sources, and definitions of the generated text
@@ -1325,18 +1834,23 @@ elab_rules : tactic
       UInt8.reduceAdd, UInt8.reduceSub, UInt8.reduceMul, UInt8.reduceDiv, UInt8.reduceMod,
       UInt8.reduceAnd, UInt8.reduceOr, UInt8.reduceXor, UInt8.reduceShiftLeft, UInt8.reduceShiftRight,
       derivedBeq, literalEq, literalLt, literalLe, widen8, widen16, widen32,
-      UInt64.or_zero, UInt64.zero_or, UInt64.shiftLeft_zero, UInt64.shiftRight_zero, zeroLe64, ltZero64,
-      ABI.nonDupMarker, mulPower, divPower, modPower])
+      UInt64.or_zero, UInt64.zero_or, UInt32.or_zero, UInt32.zero_or, UInt16.or_zero, UInt16.zero_or,
+      UInt8.or_zero, UInt8.zero_or, UInt64.shiftLeft_zero, UInt64.shiftRight_zero, zeroLe64, ltZero64,
+      default64, default32, default16, default8,
+      ABI.nonDupMarker, mulPower, powerMul, divPower, modPower])
     let { ctx, simprocs, .. } ← mkSimpContext stx (eraseLocal := false)
     let mut thms := ctx.simpTheorems
     let some first := thms[0]? | throwError "svm_same: no rules"
     -- A definition is unfolded with its equation as the proof. Left to find out that both are the same, the kernel
     -- can unfold what the definition is applied to.
     let withDefs ← defs.foldlM (init := first) fun (t : SimpTheorems) d => do
-      let t' ← t.addDeclToUnfold d
-      unless t'.isDeclToUnfold d && !(t'.toUnfoldThms.contains d) && !(← isReducible d) do return t'
-      let some equation ← getUnfoldEqnFor? d (nonRec := true) | return t'
-      t.addConst equation
+      -- Lean cannot make the equation of every definition. Such a one stays as it is: so far these only occur in what
+      -- a proof is about.
+      tryCatchRuntimeEx (do
+        let t' ← t.addDeclToUnfold d
+        unless t'.isDeclToUnfold d && !(t'.toUnfoldThms.contains d) && !(← isReducible d) do return t'
+        let some equation ← getUnfoldEqnFor? d (nonRec := true) | return t'
+        t.addConst equation) fun _ => return t
     thms := thms.set! 0 (← sources.foldlM (fun (t : SimpTheorems) d => t.addConst d) withDefs)
     let ctx := ctx.setSimpTheorems thms
     let run : Same.SameM Unit := do
@@ -1347,12 +1861,12 @@ elab_rules : tactic
           let (l, r) ← Same.sides g
           Same.walk (← Same.change g (← Same.unfoldCalled d l) { expr := r })
       -- What is known at a jump has to meet a source in which the conditions can be seen. Later, where the jumps
-      -- are joined, it is gone. In a long function that can be too deep for Lean, and then it goes without.
+      -- are joined, it is gone. In a long function that can be too deep for Lean, or too much: then it goes without.
       let g ← g.withContext do
         let (l, r) ← Same.sides g
         let env ← read
         let r' ← show MetaM Simp.Result from
-          tryCatchRuntimeEx (withCurrHeartbeats (env.normal r (whole := true))) fun _ => return { expr := r }
+          tryCatchRuntimeEx (return (← (env.inOrder r).run 0).1) fun _ => return { expr := r }
         Same.change g { expr := l } r'
       withCurrHeartbeats <| Same.walk g
       repeat
@@ -1378,19 +1892,12 @@ elab_rules : tactic
           return seen
         let some i := pending.findIdx? fun (n, _, _) => pending.all fun (n', _, _) => n' == n || !(below n').contains n
           | throwError "svm_same: the blocks call each other"
-        let (n, _, goals) := pending[i]!
+        let (n, _, jumps) := pending[i]!
         modify fun s => { s with jumps := pending.eraseIdx! i }
-        trace[svm.same] "{n}: {goals.size} jumps"
+        trace[svm.same] "{n}: {jumps.size} jumps"
         -- The jumps themselves, or the one statement that they have in common.
         let goals ← withCurrHeartbeats do
-          let one (g : MVarId) : Same.SameM (Array MVarId) := return #[(← (← Same.asLemma g).intros).2]
-          if let some g ← Same.merge? (← read).blocks goals then return ← one g
-          -- One of the sources may be further along.
-          let goals ← goals.mapM fun g => g.withContext do
-            let (l, r) ← Same.sides g
-            Same.change g { expr := l } (← Same.normal r)
-          if let some g ← Same.merge? (← read).blocks goals then return ← one g
-          return goals
+          (← Same.join jumps).mapM fun g => return (← (← Same.asLemma g).intros).2
         for g in goals do prove n g
       -- The last one only uses its own code.
       for (used, proved) in (← get).lemmas.reverse do
@@ -1402,6 +1909,7 @@ elab_rules : tactic
       blocks := blocks.foldl NameSet.insert {}
       joins := joins.foldl NameSet.insert {}
       rules := ctx
+      defs := defs.foldl NameSet.insert {}
       simprocs := simprocs }
     discard <| (run.run known).run {}
 
@@ -1528,6 +2036,17 @@ theorem neverErr0_sysSetReturnData (p len : UInt64) : NeverErr0 (sysSetReturnDat
     decide
   · cases h
 
+theorem neverErr0_sysInvokeSignedC (ix infos n seeds k : UInt64) : NeverErr0 (sysInvokeSignedC ix infos n seeds k) := by
+  intro s e s' h
+  unfold sysInvokeSignedC at h
+  dsimp only at h
+  repeat' split at h
+  all_goals first
+    | (cases h; done)
+    | (cases h; decide)
+    | (cases h; exact cpiRefusalCode_ne_zero _ _)
+    | (cases h; simp_all [bne_iff_ne])
+
 theorem neverErr0_sysGetClock (p : UInt64) : NeverErr0 (sysGetClock p) := by
   intro s e s' h
   unfold sysGetClock at h
@@ -1640,6 +2159,7 @@ macro_rules
                  | with_reducible exact neverErr0_sysGetRent _
                  | with_reducible exact neverErr0_sysCreateProgramAddress _ _ _ _
                  | with_reducible exact neverErr0_sysTryFindProgramAddress _ _ _ _ _
+                 | with_reducible exact neverErr0_sysInvokeSignedC _ _ _ _ _
                  | exact neverErr0_total (next_total _)
                  | exact neverErr0_total (skip_total _ _)
                  | exact neverErr0_total (pubkeyEq_total _ _)

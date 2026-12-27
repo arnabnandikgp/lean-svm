@@ -2,9 +2,11 @@
    The certificate of one program: the cell replay of the lowering (`LowerProgramReplay`), the optimizer and
    machine replays, the ELF read-back and hash, the frame layout and the spill check, and what they prove together.
    No `Lean.Environment`. -/
+import LeanSVM.Compiler.CellCalls
 import LeanSVM.Compiler.StrictElfDischarge
 import LeanSVM.Compiler.LowerProgramReplay
 import LeanSVM.Compiler.HostSafeCert
+import LeanSVM.Compiler.AllocHostSafe
 import LeanSVM.Svm.Chain
 import LeanSVM.Verify.Hygiene
 set_option autoImplicit false
@@ -64,12 +66,22 @@ structure FullCursorReplayCertificate where
     x.privateRegion = cursorSpillPriv optReplay.optProg frame machineReplay x.initStackSp →
     HostRespectsPrivate (cursorSpillPriv optReplay.optProg frame machineReplay x.initStackSp)
       x.hostState.cpiHandler x.hostState.cpiReturnDataHandler →
+    HostSafeCert.InvokeSafe optReplay.optProg machineReplay.entryReplay.fc
+      (machineReplay.helperReplays.map (·.fc)) x →
     HostSafePriv optReplay.optProg machineReplay.entryReplay.fc (machineReplay.helperReplays.map (·.fc))
       (cursorSpillPriv optReplay.optProg frame machineReplay x.initStackSp) x
   cellClean : ∀ (x : Input) (s : SvmState), (∃ specs ixLen, ValidSerializedInput s x.ptr specs ixLen) →
     x.ptr = ACC_MEM_LO → x.initMem = s.mem → Proofs.loadBytes x.initMem stackCell .b8 = 0 →
     x.initStackSp = sbpfInitStackSp → RodataMirror x.initMem x.rodataBase optReplay.optProg.rodata →
-    x.rodataBase.toNat + optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat → CellClean lowerReplay.target x
+    x.rodataBase.toNat + optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat →
+    CellInvoke.CellCalls lowerReplay.target x → CellClean lowerReplay.target x
+
+/-- Neither program of the certificate calls another one. -/
+def NoInvoke (c : FullCursorReplayCertificate) : Prop :=
+  programUsesSyscall c.optReplay.optProg "sol_invoke_signed_c" = false ∧
+    programUsesSyscall c.lowerReplay.target "sol_invoke_signed_c" = false
+
+instance (c : FullCursorReplayCertificate) : Decidable (NoInvoke c) := by unfold NoInvoke; infer_instance
 
 /-- Per-input certificate-specific runtime preconditions for per-frame `frameSpillPrivate` admissibility
     (kept separate from `RuntimeInputContract` so `StrictCursorDischargeSpecOn` never duplicates `P x s`). -/
@@ -81,6 +93,7 @@ structure CursorRuntimeInput (c : FullCursorReplayCertificate) (x : Input) : Pro
   roBound : x.rodataBase.toNat + c.optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat
   cpiPriv : HostRespectsPrivate (cursorSpillPriv c.optReplay.optProg c.frame c.machineReplay
     x.initStackSp) x.hostState.cpiHandler x.hostState.cpiReturnDataHandler
+  cellCalls : CellInvoke.CellCalls c.lowerReplay.target x
 
 namespace FullCursorReplayCertificate
 def toLowerEvidence (c : FullCursorReplayCertificate) : LowerEvidence :=
@@ -101,13 +114,15 @@ theorem toArtifactBinding (c : FullCursorReplayCertificate) :
 /-- Compose M10, M11b (`reach_access_disjoint_frameSpills`), and M12 (`reach_host_spillFrame_priv`)
     into `RuntimeAdmissibility` under per-frame `frameSpillPrivate`. -/
 theorem toRuntimeAdmissibility (c : FullCursorReplayCertificate) {x : Input} {s : SvmState}
-    (hContract : RuntimeInputContract x s) (hIn : CursorRuntimeInput c x) :
+    (hContract : RuntimeInputContract x s) (hIn : CursorRuntimeInput c x)
+    (invoke : HostSafeCert.InvokeSafe c.optReplay.optProg c.machineReplay.entryReplay.fc
+      (c.machineReplay.helperReplays.map (·.fc)) x) :
     RuntimeAdmissibility c.optReplay.optProg c.machineReplay.entryReplay.fc
       (c.machineReplay.helperReplays.map (·.fc)) x :=
   runtimeAdmissibility_of_frameSpill c.hFrameLayout c.hCertFrames c.hSpillProgFrame
     c.hSpillEntryParams c.hSpillEntryEnv hContract hIn.spEq hIn.privEq hIn.rodata hIn.roBound
     hIn.cpiPriv (c.sysRodataOk x s hContract hIn.spEq hIn.roBound)
-    (c.hostSafe x s hContract hIn.spEq hIn.privEq hIn.cpiPriv)
+    (c.hostSafe x s hContract hIn.spEq hIn.privEq hIn.cpiPriv invoke)
 /-- Every per-frame spill-private address of a valid `FullCursorReplayCertificate` lies strictly
     below `ACC_MEM_LO`. -/
 theorem cursorSpillPriv_below_acc (c : FullCursorReplayCertificate) :
@@ -180,7 +195,7 @@ theorem FullCursorReplayCertificate.clean_of_contract (c : FullCursorReplayCerti
     CellClean c.lowerReplay.target (abiObservationInput x) :=
   have h := runtimeInputContract_abiObservation hContract
   c.cellClean (abiObservationInput x) s h.serializedValid h.ptrEq h.inputRep.1 h.stackZero hIn.spEq hIn.rodata
-    hIn.roBound
+    hIn.roBound hIn.cellCalls
 
 /-- Refinement step from `RuntimeAdmissibility` and one source run, independent of which
     input contract produced them (shared by top-level and CPI-callee entry). -/
@@ -209,6 +224,7 @@ theorem FullCursorReplayCertificate.machineHalts_of_runEntry {P : Input → SvmS
     (hSource : SourceCorrespondenceOn P dispatch c.lowerReplay.monoProg c.lowerReplay.rodata)
     {x : Input} {s post : SvmState} {rc : UInt64}
     (hP : P x s) (hIn : CursorRuntimeInput c x)
+    (noInvoke : programUsesSyscall c.optReplay.optProg "sol_invoke_signed_c" = false)
     (hr : SolanaM.runEntry (dispatch x.ptr) s = (rc, post)) :
     ∃ z, MachineHalts c.machineReplay.whole c.optReplay.optProg.rodata x z ∧
       z.retCode = rc ∧ observeHost z.finalHost = observeHost post.toMeta ∧
@@ -217,7 +233,8 @@ theorem FullCursorReplayCertificate.machineHalts_of_runEntry {P : Input → SvmS
       (∀ other, MachineHalts c.machineReplay.whole c.optReplay.optProg.rodata x other → other = z) := by
   have h := hImpl x s hP
   have hContractAbi := runtimeInputContract_abiObservation h
-  exact c.machineHalts_of_admissible (c.toRuntimeAdmissibility h hIn) (c.clean_of_contract h hIn)
+  exact c.machineHalts_of_admissible
+    (c.toRuntimeAdmissibility h hIn (HostSafeCert.invokeSafe_of_noInvoke noInvoke)) (c.clean_of_contract h hIn)
     (stackStart_of h.inputRep.2 h.modelStackStart) h.stackZero
     (hSource (abiObservationInput x) s hContractAbi.inputRep (hAbi x s hP) rc post hr)
 
@@ -243,6 +260,7 @@ theorem FullCursorReplayCertificate.toChainRefines (c : FullCursorReplayCertific
     (hSys : SBPF.AssembleBridge.noSyscallCollision c.machineReplay.whole = true)
     (hRoBound : (if c.optReplay.optProg.rodata.size > 0 then (8 : UInt64) else 0).toNat +
       c.optReplay.optProg.rodata.size ≤ STACK_MEM_LO.toNat)
+    (noInvoke : NoInvoke c)
     (hCpiPriv : ∀ cpi, cpiTcb cpi →
       HostRespectsPrivate
         (cursorSpillPriv c.optReplay.optProg c.frame c.machineReplay sbpfInitStackSp)
@@ -285,10 +303,11 @@ theorem FullCursorReplayCertificate.toChainRefines (c : FullCursorReplayCertific
           change HostRespectsPrivate (cursorSpillPriv c.optReplay.optProg c.frame
             c.machineReplay x.initStackSp) cpi (fun _ _ => none)
           rw [hSp]
-          exact hCpiPriv cpi hCpi }
+          exact hCpiPriv cpi hCpi
+        cellCalls := CellInvoke.of_free (.inr noInvoke.2) }
     obtain ⟨z, hHalts, hRc, _, hMem, _, _⟩ :=
       c.machineHalts_of_runEntry (fun _ _ h => h) (fun _ _ h => runtimeInputContract_abiObservation h)
-        dispatch hSource hRic' hIn' hRun
+        dispatch hSource hRic' hIn' noInvoke.1 hRun
     exact ⟨z, machineHalts_with_privateRegion hHalts, hRc, fun addr hLo => hMem addr hLo⟩
   exact LeanSVM.Svm.ChainRefines.of_assembledMachine
     (asm := { bytes := c.elfReplay.textChunk.bytes, insnCount := c.elfReplay.textChunk.endPc })
@@ -315,6 +334,7 @@ theorem FullCursorReplayCertificate.toChainRefines (c : FullCursorReplayCertific
 theorem FullCursorReplayCertificate.toChainRefines_of_tcb (c : FullCursorReplayCertificate)
     (dispatch : Entrypoint) (cpiTcb : VerifyCpiHandler → Prop)
     (hAsm : c.checkAsmBridge = true)
+    (noInvoke : NoInvoke c)
     (hCpiPriv : ∀ cpi, cpiTcb cpi →
       HostRespectsPrivate
         (cursorSpillPriv c.optReplay.optProg c.frame c.machineReplay sbpfInitStackSp)
@@ -357,11 +377,12 @@ theorem FullCursorReplayCertificate.toChainRefines_of_tcb (c : FullCursorReplayC
           change HostRespectsPrivate (cursorSpillPriv c.optReplay.optProg c.frame
             c.machineReplay x.initStackSp) cpi (fun _ _ => none)
           rw [hSp]
-          exact hCpiPriv cpi hCpi }
+          exact hCpiPriv cpi hCpi
+        cellCalls := CellInvoke.of_free (.inr noInvoke.2) }
     obtain ⟨z, hHalts, hRc, _, hMem, _, _⟩ :=
       c.machineHalts_of_runEntry (fun _ _ h => h.1)
         (fun _ _ h => ⟨runtimeInputContract_abiObservation h.1, h.2⟩)
-        dispatch (hTcb.sourceCorrespondence.of_never fun x s h => never x s h.1 h.2) ⟨hRic', hSp⟩ hIn' hRun
+        dispatch (hTcb.sourceCorrespondence.of_never fun x s h => never x s h.1 h.2) ⟨hRic', hSp⟩ hIn' noInvoke.1 hRun
     exact ⟨z, machineHalts_with_privateRegion hHalts, hRc, fun addr hLo => hMem addr hLo⟩
   exact LeanSVM.Svm.ChainRefines.of_assembledMachine
     (asm := { bytes := c.elfReplay.textChunk.bytes, insnCount := c.elfReplay.textChunk.endPc })
@@ -387,13 +408,14 @@ theorem FullCursorReplayCertificate.toChainRefines_of_tcb (c : FullCursorReplayC
     account-processing programs such as `Percolator.Matcher`). -/
 theorem FullCursorReplayCertificate.toChainRefines_defaultCpi (c : FullCursorReplayCertificate)
     (dispatch : Entrypoint) (hAsm : c.checkAsmBridge = true)
+    (noInvoke : NoInvoke c)
     (hTcb : NamedFrontendTcb c dispatch)
     (never : ∀ (x : Input) (s : SvmState), RuntimeInputContract x s → x.initStackSp = sbpfInitStackSp →
       ¬ SourceRefuses c.lowerReplay.monoProg c.lowerReplay.rodata x) :
     LeanSVM.Svm.ChainRefines c.elfBytes c.elfReplay.textChunk.bytes c.optReplay.optProg.rodata
       (if c.optReplay.optProg.rodata.size > 0 then 8 else 0)
       (fun cpi => cpi = defaultCpiHandler) dispatch :=
-  c.toChainRefines_of_tcb dispatch (fun cpi => cpi = defaultCpiHandler) hAsm
+  c.toChainRefines_of_tcb dispatch (fun cpi => cpi = defaultCpiHandler) hAsm noInvoke
     (fun _cpi hEq => hEq ▸ defaultCpiHandler_respects_private _) hTcb never
 
 /-! ## 4. Concrete Zero-Premise Non-Vacuous Witness -/
@@ -474,11 +496,11 @@ def witnessFullCursorCert : FullCursorReplayCertificate :=
    ⟨0x200000000,
     { blocks := [(0, { entries := [(0, .inputPtr 0 0)] })],
       summary := ⟨#[0], { entries := [(0, .inputPtr 0 0)] }, .const 0, [], [], false, false, .unknown, .unknown⟩ },
-    [], false, none⟩,
+    [], false, none, ⟨#[], []⟩⟩,
    by decide, 0, rfl, rfl,
    fun _ _ _ _ _ => .inl (syscallPreservesRodata_of_checkHostSafePure (by decide)),
-   fun _ _ _ _ _ _ => hostSafe_of_checkHostSafePure (by decide),
-   fun _ _ _ _ _ _ _ _ _ => CellClean.of_no_alloc (by decide)⟩
+   fun _ _ _ _ _ _ _ => hostSafe_of_checkHostSafePure (by decide),
+   fun _ _ _ _ _ _ _ _ _ _ => CellClean.of_no_alloc (by decide)⟩
 /-- `LeanSVM.Svm.ChainRefines` without premises, discharged by the compiler, for `okEntry`: composes
     `witnessFullCursorCert` (`LowerProgramReplay
     .cell` + `OptProgramReplay` + `MachineReplay` + `ElfReplay` + `SpillProgCert`) through `assemble_sound` into the compiler-validator-free `ChainRefines`
@@ -487,7 +509,7 @@ theorem witness_ok_chainRefines :
     LeanSVM.Svm.ChainRefines cursorWitnessElf cursorWitnessText.bytes ByteArray.empty 0
       (fun cpi => cpi = defaultCpiHandler) okEntry :=
   witnessFullCursorCert.toChainRefines okEntry (fun cpi => cpi = defaultCpiHandler)
-    (by decide) (by decide) (by decide) (by decide) (by decide)
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
     (fun cpi hEq => hEq ▸ defaultCpiHandler_respects_private _)
     (fun x s hi _ rc post hr => cursorWitness_sourceCorr x s hi rc post hr)
     (fun _ s _ _ _ hErr => by

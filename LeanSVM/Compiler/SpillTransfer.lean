@@ -3680,6 +3680,9 @@ def checkSpillSyscallWrites (env : SpillEnv) (sym : String) (args : Array VReg) 
   else if sym == "sol_create_program_address" then spillWritable (a 3) 32
   else if sym == "sol_try_find_program_address" then
     spillWritable (a 3) 32 && spillWritable (a 4) 1
+  else if sym == "sol_invoke_signed_c" then
+    -- only a call without account infos: it writes nothing. The 40 bytes of the instruction are read.
+    a 2 == .const 0 && spillWritable (a 0) 40
   else if sym == "sol_get_return_data" then
     match a 1 with
     | .const n => n == 0 || (spillWritable (a 0) n.toNat && spillWritable (a 2) 32)
@@ -3711,6 +3714,7 @@ def syscallPreservesAccClean (spHi : Int) (env : SpillEnv) (sym : String) (args 
   | "sol_try_find_program_address" =>
       spillPtrBelowAccLo spHi (a 3) 32 && spillPtrBelowAccLo spHi (a 4) 1
   | "sol_create_program_address" => spillPtrBelowAccLo spHi (a 3) 32
+  | "sol_invoke_signed_c" => a 2 == .const 0
   | _ => false
 def spillStmtClean (spLo spHi : Int) (env : SpillEnv) (s : Stmt) (accClean : Bool := true) : Bool :=
   match s with
@@ -4709,6 +4713,15 @@ private theorem spillAlloc_sound_walk (ws : SpillWalkSpec) (k : Nat) (sp spHi fr
         ((st.setVReg d cv).vregs bs.1 + UInt64.ofNat bs.2.1.toNat) .b8)
       rw [keep _ (by omega)]
       exact val
+
+/-- An `accIdx` arm of a walk edge that keeps its value, whether or not the arm has to split on its flags first. -/
+local macro "keepIdx" d:ident inB:ident : tactic => do
+  let h := Lean.mkIdent `hSpec
+  let b := Lean.mkIdent `hBR
+  let lem := Lean.mkIdent `modelsWalk_idxFree_le
+  `(tactic| first
+    | exact $lem $h $b
+    | (cases $d:ident <;> (try cases $inB:ident) <;> exact $lem $h $b))
 
 theorem spillTransferRange_sound_walk (sp spLo spHi frameLo : Int) (stackAllocBytes : Nat)
     (preEnv postEnv : SpillEnv) (s : Stmt) (st st' : IRState)
@@ -7342,6 +7355,11 @@ def bindSpillParams (env : SpillEnv) (params args : Array VReg) : SpillEnv :=
   let e1 := (params.toList.zip (args.toList.map env.get)).foldl (fun acc kv => acc.set kv.1 kv.2) env
   ⟨e1.entries, bindAffRels env.affRels params.toList args.toList, env.stackSlots,
     env.boxSlots.filter fun bs => !(params.toList.contains bs.1)⟩
+private theorem modelsWalk_idxFree_le {ws : SpillWalkSpec} {k k' : Nat} {sp frameLo : Int} {a b : SpillVal}
+    {w : UInt64} (h : (b.isWalkIdxFree && SpillVal.le a b) = true) (hA : a.ModelsWalk ws k sp frameLo w) :
+    b.ModelsWalk ws k' sp frameLo w :=
+  modelsWalk_k_indep (Bool.and_eq_true _ _ |>.mp h).1
+    (spillVal_le_sound_walk ws k sp frameLo a b w (Bool.and_eq_true _ _ |>.mp h).2 hA)
 def checkWalkEdge0 (bound tgtEnv : SpillEnv) : Bool :=
   tgtEnv.affRels.isEmpty &&
   tgtEnv.stackSlots.isEmpty &&
@@ -7352,7 +7370,7 @@ def checkWalkEdge0 (bound tgtEnv : SpillEnv) : Bool :=
     | .accWalk false .any => bound.get p.1 == .inputPtr 8 8
     | .accIdx false false false => bound.get p.1 == .const 0
     | .accIdx true false false => bound.get p.1 == .accCount
-    | tv => !tv.isWalkStep && SpillVal.le (bound.get p.1) tv
+    | tv => tv.isWalkIdxFree && SpillVal.le (bound.get p.1) tv
 def checkWalkEdgeSucc (bound tgtEnv : SpillEnv) : Bool :=
   tgtEnv.affRels.isEmpty &&
   tgtEnv.stackSlots.isEmpty &&
@@ -7362,7 +7380,7 @@ def checkWalkEdgeSucc (bound tgtEnv : SpillEnv) : Bool :=
   tgtEnv.entries.all fun p => match tgtEnv.get p.1 with
     | .accWalk false .any => bound.get p.1 == .accWalk true .any
     | .accIdx d false false => bound.get p.1 == .accIdx d true false
-    | tv => !tv.isWalkStep && SpillVal.le (bound.get p.1) tv
+    | tv => tv.isWalkIdxFree && SpillVal.le (bound.get p.1) tv
 /-- Entry into an account walk that starts at account `idx`, after the accounts before it were read one by one. -/
 def checkWalkEdgeAt (idx : Nat) (bound tgtEnv : SpillEnv) : Bool :=
   tgtEnv.affRels.isEmpty &&
@@ -7376,7 +7394,7 @@ def checkWalkEdgeAt (idx : Nat) (bound tgtEnv : SpillEnv) : Bool :=
       | _ => false
     | .accIdx true false false => bound.get p.1 == .accRem idx
     | .accIdx false false false => false
-    | tv => !tv.isWalkStep && SpillVal.le (bound.get p.1) tv
+    | tv => tv.isWalkIdxFree && SpillVal.le (bound.get p.1) tv
 /-- `checkWalkEdgeAt` at the account that the remaining-account counter names. -/
 def checkWalkEdgeRem (bound tgtEnv : SpillEnv) : Bool :=
   bound.entries.any fun p => match bound.get p.1 with
@@ -7672,7 +7690,7 @@ theorem spillBlockEntry_sound_walk (sp frameLo : Int) (srcEnv dstEnv : SpillEnv)
           case accWalk next kind =>
             cases next
             · cases kind
-              all_goals try exact Bool.noConfusion hSpec
+              all_goals try exact modelsWalk_idxFree_le hSpec hBR
               have hEq := beq_iff_eq.mp hSpec
               change ((bindSpillParams srcEnv params args).get r).ModelsWalk ws k sp frameLo _ at hBR
               rw [hEq] at hBR
@@ -7685,7 +7703,7 @@ theorem spillBlockEntry_sound_walk (sp frameLo : Int) (srcEnv dstEnv : SpillEnv)
                 change ((bindParallelVals st (params.toList.zip (args.toList.map st.vregs))).vregs r).toNat = _
                 omega
               exact ⟨Nat.zero_le _, hPtr.trans (accWalk_zero ws.accs).symm⟩
-            · exact Bool.noConfusion hSpec
+            · exact modelsWalk_idxFree_le hSpec hBR
           case accIdx d next inB =>
             cases next
             · cases inB
@@ -7704,14 +7722,9 @@ theorem spillBlockEntry_sound_walk (sp frameLo : Int) (srcEnv dstEnv : SpillEnv)
                   exact ⟨⟨Nat.zero_le _, fun h => Bool.noConfusion h⟩, by
                     change (bindParallelVals st (params.toList.zip (args.toList.map st.vregs))).vregs r = _
                     simp [hBR]⟩
-              · exact absurd hSpec (by simp [SpillVal.isWalkStep])
-            · exact absurd hSpec (by simp [SpillVal.isWalkStep])
-          all_goals
-            simp only [Bool.and_eq_true, Bool.not_eq_true', SpillVal.isWalkStep] at hSpec
-            first
-            | exact False.elim (Bool.noConfusion hSpec.1)
-            | exact modelsWalk_of_not_walkStep (by simp [SpillVal.isWalkStep])
-                (spillVal_le_sound_walk ws k sp frameLo _ _ _ hSpec.2 hBR)
+              · keepIdx d inB
+            · keepIdx d inB
+          all_goals exact modelsWalk_idxFree_le hSpec hBR
         · simp [SpillEnv.get, getList_none r dstEnv.entries (fun v hv => hMemD ⟨v, hv⟩),
             SpillVal.ModelsWalk, SpillVal.Models, spillAddr]
       · simp only [checkWalkEdgeSucc, Bool.and_eq_true, List.all_eq_true, List.any_eq_true,
@@ -7757,23 +7770,18 @@ theorem spillBlockEntry_sound_walk (sp frameLo : Int) (srcEnv dstEnv : SpillEnv)
           case accWalk next kind =>
             cases next
             · cases kind
-              all_goals try exact Bool.noConfusion hSpec
+              all_goals try exact modelsWalk_idxFree_le hSpec hBR
               rw [beq_iff_eq.mp hSpec] at hBR
               exact ⟨hkSucc, hBR.2.2⟩
-            · exact Bool.noConfusion hSpec
+            · exact modelsWalk_idxFree_le hSpec hBR
           case accIdx d next inB =>
             cases next
             · cases inB
               · rw [beq_iff_eq.mp hSpec] at hBR
                 exact ⟨⟨hkSucc, fun h => Bool.noConfusion h⟩, hBR.2⟩
-              · exact absurd hSpec (by simp [SpillVal.isWalkStep])
-            · exact absurd hSpec (by simp [SpillVal.isWalkStep])
-          all_goals
-            simp only [Bool.and_eq_true, Bool.not_eq_true', SpillVal.isWalkStep] at hSpec
-            first
-            | exact False.elim (Bool.noConfusion hSpec.1)
-            | exact modelsWalk_of_not_walkStep (by simp [SpillVal.isWalkStep])
-                (spillVal_le_sound_walk ws k sp frameLo _ _ _ hSpec.2 hBR)
+              · keepIdx d inB
+            · keepIdx d inB
+          all_goals exact modelsWalk_idxFree_le hSpec hBR
         · simp [SpillEnv.get, getList_none r dstEnv.entries (fun v hv => hMemD ⟨v, hv⟩),
             SpillVal.ModelsWalk, SpillVal.Models, spillAddr]
       · simp only [checkWalkEdgeRem, List.any_eq_true] at hER
@@ -7848,23 +7856,18 @@ theorem spillBlockEntry_sound_walk (sp frameLo : Int) (srcEnv dstEnv : SpillEnv)
           case accWalk next kind =>
             cases next
             · cases kind
-              all_goals try exact Bool.noConfusion hSpec
+              all_goals try exact modelsWalk_idxFree_le hSpec hBR
               exact ⟨hkIdx, (walkAt r hSpec).2⟩
-            · exact Bool.noConfusion hSpec
+            · exact modelsWalk_idxFree_le hSpec hBR
           case accIdx d next inB =>
             cases next
             · cases inB
               · cases d
-                · exact Bool.noConfusion hSpec
+                · exact modelsWalk_idxFree_le hSpec hBR
                 · exact ⟨⟨hkIdx, fun h => Bool.noConfusion h⟩, (remAt r (beq_iff_eq.mp hSpec)).2⟩
-              · exact absurd hSpec (by simp [SpillVal.isWalkStep])
-            · exact absurd hSpec (by simp [SpillVal.isWalkStep])
-          all_goals
-            simp only [Bool.and_eq_true, Bool.not_eq_true', SpillVal.isWalkStep] at hSpec
-            first
-            | exact False.elim (Bool.noConfusion hSpec.1)
-            | exact modelsWalk_of_not_walkStep (by simp [SpillVal.isWalkStep])
-                (spillVal_le_sound_walk ws k sp frameLo _ _ _ hSpec.2 hBR)
+              · keepIdx d inB
+            · keepIdx d inB
+          all_goals exact modelsWalk_idxFree_le hSpec hBR
         · simp [SpillEnv.get, getList_none r dstEnv.entries (fun v hv => hMemD ⟨v, hv⟩),
             SpillVal.ModelsWalk, SpillVal.Models, spillAddr]
 
@@ -8796,6 +8799,21 @@ private theorem evalCallArg_below_acc {ws : SpillWalkSpec} {k : Nat} {sp spHi fr
   match iv with
   | 0 | 1 | 2 | 3 | 4 =>
     exact spillPtrBelowAccLo_walk_bounds hn hHi (hAt _) hSafe
+private theorem evalCallArg_const {ws : SpillWalkSpec} {k : Nat} {sp frameLo : Int} {env : SpillEnv}
+    (ir : IRState) (args : Array VReg) (hRegs : ∀ r, (env.get r).ModelsWalk ws k sp frameLo (ir.vregs r))
+    {n : UInt64} (h : (args[2]?.map env.get).getD .unknown = .const n) :
+    (ProgramRefinement.evalCallArgs ir args).2.2.1 = n := by
+  change (if hi : 2 < args.size then ir.vregs args[2] else 0) = n
+  by_cases hi : 2 < args.size
+  · rw [Array.getElem?_eq_getElem hi] at h
+    have := hRegs args[2]
+    simp only [Option.map_some, Option.getD_some] at h
+    rw [h] at this
+    simp only [hi, ↓reduceDIte]
+    exact this
+  · rw [Array.getElem?_eq_none (Nat.le_of_not_lt hi)] at h
+    cases h
+
 private theorem svmStep_unit_some {st : SvmStep Unit} {rv : UInt64} {mem' : UInt64 → UInt8}
     {env' : CompileProofs.SvmMeta}
     (h : (match st with | .ok () s' => some (0, s'.mem, s'.toMeta) | .err _ _ => none) =
@@ -8828,6 +8846,34 @@ private theorem hashSyscall_mem_above_acc {cond : Bool} {s : SvmState} {dst : UI
     refine writeBytes_mem_above_acc _ _ _ _ ?_ ha
     rw [hLen]
     exact hBd
+/-- A call without account infos leaves memory as it was, whatever the handler does. -/
+theorem sysInvokeSignedC_noInfos_mem {ix infos seeds n rc : UInt64} {s t : SvmState}
+    (run : sysInvokeSignedC ix infos 0 seeds n s = .ok rc t) : t.mem = s.mem := by
+  unfold sysInvokeSignedC at run
+  split at run
+  · cases run
+  dsimp only at run
+  split at run
+  · cases run
+  split at run
+  · cases run
+  split at run
+  · cases run
+  split at run
+  · cases run
+  split at run
+  · cases run
+  split at run
+  · cases run
+  cases run
+  funext a
+  have none_ : ∀ inv : CpiInvocation, inv.infos = [] → cpiActiveInfos s.mem inv = [] := fun inv h =>
+    List.sublist_nil.mp (h ▸ cpiActiveInfos_sublist s.mem inv)
+  simp only [none_ _ (show (decodeCpiInvocation s.mem ix infos 0 seeds n s.callerProgramId s.txDataAllocated
+    s.callerSlotPrivileges s.slot s.epochStartTimestamp s.epoch s.leaderScheduleEpoch s.unixTimestamp s.rent
+    s.callerSlots).infos = [] from rfl), List.filterMap_nil, List.any_nil, Bool.false_eq_true,
+    ↓reduceIte]
+
 /-- Any syscall accepted by `syscallPreservesAccClean` preserves all memory at or above `ACC_MEM_LO`. -/
 theorem solanaSyscallSem_preserves_accMem {ws : SpillWalkSpec} {k : Nat} {sp spHi frameLo : Int}
     {env : SpillEnv} {sym : String} {args : Array VReg} {ir : IRState}
@@ -8999,6 +9045,13 @@ theorem solanaSyscallSem_preserves_accMem {ws : SpillWalkSpec} {k : Nat} {sp spH
               exact hBd3
           · cases hR
             rfl
+  · have zero : (ProgramRefinement.evalCallArgs ir args).2.2.1 = 0 := by
+      have count := evalCallArg_const ir args hRegs (beq_iff_eq.mp hClean)
+      exact count
+    simp only [CompileProofs.solanaSyscallSem] at hSys
+    obtain ⟨_, s', hR, rfl⟩ := svmStep_u64_some hSys
+    rw [zero] at hR
+    exact congrFun (sysInvokeSignedC_noInfos_mem hR) a
   · exact Bool.noConfusion hClean
 private theorem stackPtrFitsCallerBox_models {sp frameLo spLo spHi : Int}
     {ancSpills allSpills written : List (Int × Int)} {a b : SpillVal} {w : UInt64}

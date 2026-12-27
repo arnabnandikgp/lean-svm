@@ -205,8 +205,8 @@ private theorem ixProg_unchanged_of_dirtyData (b : TxSlotBundle c ms sg ix pid m
     unfold inSpanNat at span
     omega
 
-/-- **Zero-Obligation Mid-Pipeline `Query.Decodes`**:
-    For ANY `MemStackOr b.sPre sMid (dirtyData b preDirty)`, immediately reconstructs
+/-- `Query.Decodes` in the middle of a pipeline, with nothing to prove: for any
+    `MemStackOr b.sPre sMid (dirtyData b preDirty)`, reconstructs
     `Query.Decodes l (midInputs b index sMid) (slotCursor b index) sMid`. -/
 theorem decodeSlots_dirty (b : TxSlotBundle c ms sg ix pid ms.length)
     (index : ι → Fin ms.length) (full : ∀ i, b.nonDup (index i) = true)

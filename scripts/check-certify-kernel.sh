@@ -19,11 +19,11 @@
 #      offsets 0 and 32 in the entry function and in a helper.
 set -euo pipefail
 
-lake build lean-svm LeanSVM.Compiler.FrontendDischarge LeanSVM.Compiler.MeaningTcb \
+lake build lean-svm \
   LeanSVM.Verify.DslStoresTest LeanSVM.Verify.MeaningHelperTest LeanSVM.Verify.MeaningLoopTest LeanSVM.Svm.RealBytesChainProg \
-  LeanSVM.Verify.MeaningArithTest LeanSVM.Verify.MeaningMemTest LeanSVM.Verify.MeaningRefusalTest LeanSVM.Verify.ReadBackSharingTest \
-  LeanSVM.Svm.CertSyscallProg LeanSVM.Svm.CertPdaProg LeanSVM.Svm.CertScaleProg LeanSVM.Svm.ElfStepBridge Examples.Counter Examples.ShadowCert \
-  Examples.ShadowCertMacro LeanSVM.Compiler.InputAddrTest
+  LeanSVM.Verify.MeaningArithTest LeanSVM.Verify.MeaningJoinTest LeanSVM.Verify.MeaningMemTest LeanSVM.Verify.MeaningRefusalTest LeanSVM.Verify.ReadBackSharingTest \
+  LeanSVM.Svm.CertSyscallProg LeanSVM.Svm.CertCpiProg LeanSVM.Svm.CertPdaProg LeanSVM.Svm.CertScaleProg LeanSVM.Svm.ElfStepBridge Examples.Counter Examples.ShadowCert \
+  Examples.ShadowCertMacro LeanSVM.Compiler.InputAddrTest LeanSVM.Verify.WalkKeepTest
 
 bin=.lake/build/bin/lean-svm
 work=.lake/build/check-certify-kernel
@@ -105,8 +105,9 @@ passes "$loop" "$loop.searchEntry" certifiedElf_so
 # Types of arguments and results, arithmetic, then loads, stores and `Bool` operations.
 # The older path must not be what passed.
 arith=LeanSVM.Verify.MeaningArithTest
+join=LeanSVM.Verify.MeaningJoinTest
 mem=LeanSVM.Verify.MeaningMemTest
-for d in "$own.viewEntry" "$own.valueEntry" "$own.boolEntry" "$own.lambdaEntry" "$own.doneEntry" "$own.flagEntry" "$own.tellEntry" "$own.keyEntry" "$own.roundedEntry" "$own.quoteEntry" "$own.boolJoinEntry" "$arith.entry" "$mem.entry"; do
+for d in "$own.viewEntry" "$own.valueEntry" "$own.boolEntry" "$own.lambdaEntry" "$own.doneEntry" "$own.flagEntry" "$own.tellEntry" "$own.keyEntry" "$own.roundedEntry" "$own.quoteEntry" "$own.boolJoinEntry" "$join.capEntry" "$join.ageEntry" "$join.noteEntry" "$arith.entry" "$mem.entry" "$own.twoWaysEntry"; do
   passes "${d%.*}" "$d" certifiedElf_so
   if grep -q "read-back not available" "$work/$d.log"; then
     echo "FAIL: $d was not read back"
@@ -114,7 +115,15 @@ for d in "$own.viewEntry" "$own.valueEntry" "$own.boolEntry" "$own.lambdaEntry" 
   fi
 done
 passes "$sys" "$sys.clockHelperEntry" certifiedElf_so
-refused "$sys" "$sys.invokeEntry" "unsupported syscall"
+# A call to another program with one account and no `calls_clear` lemma.
+refused "$sys" "$sys.invokeEntry" "is not shown to read only memory the program may show"
+# A call with no account and no seed is, from the program's `calls_clear` lemma.
+cpi=LeanSVM.Svm.CertCpiProg
+passes "$cpi" "$cpi.callEntry" certifiedElf_so
+# A call with an account that signs by a signer seed, every premise proved.
+passes "$cpi" "$cpi.signedEntry" certifiedElf_so
+# The same program passing four bytes of its own stack frame to the call: no lemma fits, and the certificate fails.
+refused "$cpi" "$cpi.leakEntry" "is not shown to read only memory the program may show"
 # A syscall that can be refused (`tailEntry`), the program's own failure with the same code, and a
 # program that goes on after the syscall's error, which the machine does not.
 ret=LeanSVM.Verify.MeaningRefusalTest
@@ -125,6 +134,8 @@ for d in "$ret.tailEntry" "$ret.failEntry"; do
     exit 1
   fi
 done
+# Named accounts read after the walk over the remaining ones, with a stack buffer.
+passes LeanSVM.Verify.WalkKeepTest LeanSVM.Verify.WalkKeepTest.keptEntry certifiedElf_so
 refused "$ret" "$ret.catchEntry" "unsupported recovery from a hardware syscall error"
 # The Rent sysvar into the stack, and into the account data, where the certificate cannot show that it is accepted.
 passes "$ret" "$ret.rentEntry" certifiedElf_so
