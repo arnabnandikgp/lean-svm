@@ -414,7 +414,7 @@ theorem memcpy_spillFrame (S F : Ptr → Prop) (a : Args) (md : SvmMeta) (irMem 
       a.2.2.1.toNat (Nat.le_refl _) (SvmState.ofMemMeta irMem md) (SvmState.ofMemMeta machMem md) hAgree
     refine ⟨_, ?_, hLoopAg, fun addr hF => hLoopF addr hF⟩
     simp only [memcpy_loop_meta, SvmState.toMeta_ofMemMeta]
-private theorem memcmpLoop_agree {S : Ptr → Prop} (a b : UInt64) : ∀ n (off : UInt64)
+theorem memcmpLoop_agree {S : Ptr → Prop} (a b : UInt64) : ∀ n (off : UInt64)
     (s₁ s₂ : SvmState), MemAgreeOutside S s₁.mem s₂.mem →
     BytesVisible S (a + off) n → BytesVisible S (b + off) n →
     s₁.memcmpLoop a b n off = s₂.memcmpLoop a b n off

@@ -288,25 +288,68 @@ private theorem call_twin {sym : String} (allowed : sym ∈ staticHostSyscalls)
           rw [ite_eq_right c, ite_eq_right d]
           exact congrArg (fun md => some ((0 : UInt64), _, md)) (meta_ h)
 
-private theorem host_twin {sym : String} (allowed : sym ∈ staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data"])
+private theorem getReply_twin {m1 m2 : UInt64 → UInt8} {a n b rc : UInt64} {s s' t : SvmState}
+    (tw : Twin m1 m2 s t) (run : sysGetReturnData a n b s = .ok rc s') :
+    ∃ t', sysGetReturnData a n b t = .ok rc t' ∧ Twin m1 m2 s' t' := by
+  have h : t.returnData = s.returnData := by rw [tw.1]
+  have hp : t.returnDataProgramId = s.returnDataProgramId := by rw [tw.1]
+  unfold sysGetReturnData at run ⊢
+  rw [h, hp]
+  dsimp only at run ⊢
+  split at run
+  · rename_i empty
+    cases run
+    exact ⟨t, ite_eq_left empty, tw⟩
+  · rename_i nonempty
+    rw [ite_eq_right nonempty]
+    split at run
+    · cases run
+    · rename_i ok
+      cases run
+      exact ⟨_, ite_eq_right ok, (tw.writeBytes _ _).writeBytes _ _⟩
+
+private theorem host_twin {sym : String} (allowed : sym ∈ staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data", "sol_get_return_data", "sol_memcmp_"])
     {args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64} {m1 m2 : UInt64 → UInt8} {env env' : SvmMeta} {rv : UInt64}
     {mem1 : UInt64 → UInt8} (reads : PdaWitness.isPdaSym sym = true → SameReads args env m1 m2)
     (ret : sym = "sol_set_return_data" →
       (SvmState.ofMemMeta m1 env).readBytes args.1 args.2.1.toNat =
       (SvmState.ofMemMeta m2 env).readBytes args.1 args.2.1.toNat)
+    (cmp : sym = "sol_memcmp_" →
+      (SvmState.ofMemMeta m1 env).memcmpLoop args.1 args.2.1 args.2.2.1.toNat 0 =
+      (SvmState.ofMemMeta m2 env).memcmpLoop args.1 args.2.1 args.2.2.1.toNat 0)
     (run : solanaSyscallSem.call sym args m1 env = some (rv, mem1, env')) :
     ∃ mem2, solanaSyscallSem.call sym args m2 env = some (rv, mem2, env') ∧
       ∀ a, mem1 a = mem2 a ∨ (mem1 a = m1 a ∧ mem2 a = m2 a) := by
   rcases List.mem_append.1 allowed with allowed | result
   case inr =>
-    obtain rfl := List.mem_singleton.mp result
-    have same := ret rfl
-    by_cases bad : (decide (args.2.1 > MAX_RETURN_DATA) || (args.2.1 != 0 && args.1 == 0)) = true
-    · simp only [solanaSyscallSem, sysSetReturnData, bad, ite_true] at run
-      cases run
-    · simp only [solanaSyscallSem, sysSetReturnData, bad, Bool.false_eq_true, ite_false, ← same] at run ⊢
-      cases run
-      exact ⟨m2, rfl, fun _ => .inr ⟨rfl, rfl⟩⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at result
+    have start : Twin m1 m2 (SvmState.ofMemMeta m1 env) (SvmState.ofMemMeta m2 env) :=
+      ⟨rfl, fun _ => .inr ⟨rfl, rfl⟩⟩
+    rcases result with rfl | rfl | rfl
+    · have same := ret rfl
+      by_cases bad : (decide (args.2.1 > MAX_RETURN_DATA) || (args.2.1 != 0 && args.1 == 0)) = true
+      · simp only [solanaSyscallSem, sysSetReturnData, bad, ite_true] at run
+        cases run
+      · simp only [solanaSyscallSem, sysSetReturnData, bad, Bool.false_eq_true, ite_false, ← same] at run ⊢
+        cases run
+        exact ⟨m2, rfl, fun _ => .inr ⟨rfl, rfl⟩⟩
+    · simp only [solanaSyscallSem] at run ⊢
+      split at run
+      · rename_i rc post hs
+        cases run
+        obtain ⟨t, ht, tw⟩ := getReply_twin (a := args.1) (n := args.2.1) (b := args.2.2.1)
+          (t := SvmState.ofMemMeta m2 env) start hs
+        rw [ht]
+        have sameMeta : t.toMeta = post.toMeta := by rw [tw.1]; rfl
+        exact ⟨_, congrArg (fun md => some (rv, t.mem, md)) sameMeta, tw.2⟩
+      · cases run
+    · have same := cmp rfl
+      by_cases bad : (args.2.2.2.1.toNat % 4 != 0) = true
+      · simp only [solanaSyscallSem, sysMemcmp, bad, ite_true] at run
+        cases run
+      · simp only [solanaSyscallSem, sysMemcmp, bad, ← same] at run ⊢
+        cases run
+        exact ⟨_, rfl, (start.writeU32 _ _).2⟩
   rcases List.mem_append.1 allowed with static | pda
   · exact call_twin static run
   have pda : PdaWitness.isPdaSym sym = true := by
@@ -575,7 +618,7 @@ private theorem Tracked.of_reach {first c : IRCursor} (start : Tracked p ec hs x
 
 /-- No statement but `alloc`, and no syscall, touches the cell, at any cursor of the run. -/
 private theorem cellClean_of_admissible (allocates : p.allocates = true)
-    (host : hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data"] ++ ["sol_invoke_signed_c"]) p = true)
+    (host : hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data", "sol_get_return_data", "sol_memcmp_"] ++ ["sol_invoke_signed_c"]) p = true)
     (cpi : CellCalls p x)
     (kept : ∀ f fc d saved D ss (st : IRState) (env : Host),
       ReachD p ec hs x f fc d saved D (.stmts ss) st env → RuntimeHostHandlers.HostHandlersPreserved x.hostState env)
@@ -588,6 +631,13 @@ private theorem cellClean_of_admissible (allocates : p.allocates = true)
       ReachD p ec hs x f fc d saved D (.stmts (.syscall dst "sol_set_return_data" args :: rest)) st env →
       LowerSyscallFraming.BytesVisible (CellByte p.allocates)
         (evalCallArgs st args).1 (evalCallArgs st args).2.1.toNat)
+    (compares : ∀ f fc d saved D dst args rest (st : IRState) (env : Host),
+      ReachD p ec hs x f fc d saved D (.stmts (.syscall dst "sol_memcmp_" args :: rest)) st env →
+      ∀ m, MemAgreeOutside (CellByte p.allocates) st.mem m →
+        (SvmState.ofMemMeta st.mem env).memcmpLoop (evalCallArgs st args).1 (evalCallArgs st args).2.1
+          (evalCallArgs st args).2.2.1.toNat 0 =
+        (SvmState.ofMemMeta m env).memcmpLoop (evalCallArgs st args).1 (evalCallArgs st args).2.1
+          (evalCallArgs st args).2.2.1.toNat 0)
     (headers : ∀ f fc d saved D dst args rest (st : IRState) (env : Host),
       ReachD p ec hs x f fc d saved D (.stmts (.syscall dst "sol_invoke_signed_c" args :: rest)) st env →
       CallHeaderOff p.allocates (evalCallArgs st args) ∧
@@ -678,7 +728,10 @@ private theorem cellClean_of_admissible (allocates : p.allocates = true)
           subst sym
           exact LowerSyscallFraming.readBytes_agree _ (SvmState.ofMemMeta c.st.mem c.env)
             (SvmState.ofMemMeta mem c.env) _ _ (fun a ha => agree a ha)
-            (returns _ _ _ _ _ _ _ _ _ _ reach)) run
+            (returns _ _ _ _ _ _ _ _ _ _ reach)) (by
+          intro cmp
+          subst sym
+          exact compares _ _ _ _ _ _ _ _ _ _ reach mem (fun a ha => agree a ha)) run
       rw [run'] at none_
       cases none_
   by_cases isCall : sym = "sol_invoke_signed_c"
@@ -702,7 +755,10 @@ private theorem cellClean_of_admissible (allocates : p.allocates = true)
       subst sym
       exact (LowerSyscallFraming.readBytes_agree _ (SvmState.ofMemMeta c.st.mem c.env)
             (SvmState.ofMemMeta mem c.env) _ _ (fun a ha => agree a ha)
-        (returns _ _ _ _ _ _ _ _ _ _ reach)).symm) run
+        (returns _ _ _ _ _ _ _ _ _ _ reach)).symm) (by
+      intro cmp
+      subst sym
+      exact (compares _ _ _ _ _ _ _ _ _ _ reach mem (fun a ha => agree a ha)).symm) run
   refine ⟨mem'', run', fun a ha => ?_, fun a ha => ?_⟩
   · rcases same a with e | ⟨old, new⟩
     · exact e.symm
@@ -841,7 +897,7 @@ theorem cellClean_of_check {target optProg : Program} (k : RawCellCheck target) 
     have checks : PdaWitness.checkPdaArgs (spillSites k.frame (noSpill k.norm.entry)
         (k.norm.helpers.toList.map noSpill) xr.initStackSp.toNat k.spill k.norm PdaWitness.isPdaSym) k.norm = true := by
       rw [spEq]
-      refine (Bool.or_eq_true _ _ |>.mp host.2.1).resolve_left fun static => ?_
+      refine (Bool.or_eq_true _ _ |>.mp host.2.1.1).resolve_left fun static => ?_
       have mem := syscall_sym_mem_of_hasOnlySyscallsIn static (reach_to_irReach reach.toReach)
       simp only [PdaWitness.isPdaSym, Bool.or_eq_true, beq_iff_eq] at pda
       rcases pda with rfl | rfl
@@ -870,8 +926,23 @@ theorem cellClean_of_check {target optProg : Program} (k : RawCellCheck target) 
       obtain ⟨walk?, hWalk, hInit⟩ := exists_initSpill (p := k.norm) (scert := k.spill) (x := xr) k.hParams k.hEnv
         valid ptr memory
       obtain ⟨low, high⟩ := reach_return_window walk? hWalk k.hLayout k.hFrames lo hi
-        (spEq ▸ k.hSpill) rfl hInit (fun _ => zero) reach (by rw [spEq]; exact host.2.2)
+        (spEq ▸ k.hSpill) rfl hInit (fun _ => zero) reach (by rw [spEq]; exact host.2.1.2)
       exact return_visible (fun _ h => .inr h.2.1) low high)
+      (by
+        intro f fc d saved D dst args rest st env reach m agree
+        obtain ⟨walk?, hWalk, hInit⟩ := exists_initSpill (p := k.norm) (scert := k.spill) (x := xr) k.hParams k.hEnv
+          valid ptr memory
+        obtain ⟨e, found, models⟩ := reach_site_env (want := ReplySites.want) walk? hWalk k.hLayout k.hFrames lo hi
+          (spEq ▸ k.hSpill) rfl hInit (fun _ => zero) reach rfl
+        have checked : ReplySites.checked k.frame (noSpill k.norm.entry) (k.norm.helpers.toList.map noSpill)
+            xr.initStackSp.toNat k.spill k.norm = true := by rw [spEq]; exact host.2.2
+        obtain ⟨left, right⟩ := ReplySites.compare_visible (D := CellByte k.norm.allocates)
+          models (fun _ h => .inr h.2.1) (fun a h => by
+            have low := h.2.1
+            have high := h.2.2
+            exact ⟨Nat.le_trans (by decide) low, Nat.lt_of_lt_of_le high (by decide)⟩)
+          (List.all_eq_true.mp checked _ found)
+        exact memcmpLoop_agree _ _ _ 0 _ _ agree (by simpa using left) (by simpa using right))
       fun _ _ _ _ _ _ _ _ _ _ reach => by
         obtain ⟨walk?, hWalk, hInit⟩ := exists_initSpill (p := k.norm) (scert := k.spill) (x := xr) k.hParams k.hEnv
           valid ptr memory

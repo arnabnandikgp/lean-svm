@@ -4475,7 +4475,7 @@ theorem IRReach.loc_in_prog {p x f loc ir env} (hr : IRReach p x f loc ir env) :
   | callee _ hFind _ _ | calleeTagWord _ hFind _ _ =>
     exact List.mem_cons_of_mem _ (List.mem_of_find?_eq_some hFind)
   | jump _ _ _ _ _ _ ih => exact ih
-private def ValModelsOpt (walk? : Option SpillWalkSpec) (k : Nat) (sp frameLo : Int)
+def ValModelsOpt (walk? : Option SpillWalkSpec) (k : Nat) (sp frameLo : Int)
     (v : SpillVal) (w : UInt64) : Prop :=
   match walk? with
   | none => v.Models sp frameLo w
@@ -6878,7 +6878,7 @@ private theorem valModelsOpt_nonWalkOff_to_models {walk? : Option SpillWalkSpec}
   | some ws =>
     cases p
     all_goals simp_all [ValModelsOpt, SpillVal.ModelsWalk, spillWritable, spillAddr]
-private theorem with_envModels_reg_val {sp frameLo : Int} {env : SpillEnv} {ir : IRState}
+theorem with_envModels_reg_val {sp frameLo : Int} {env : SpillEnv} {ir : IRState}
     {walk? : Option SpillWalkSpec} {accClean : Bool} {k? : Option Nat}
     (hMod : SpillEnvModels sp frameLo env ir walk? accClean k?) (r : VReg)
     {P : Prop} (hK : ∀ k, ValModelsOpt walk? k sp frameLo (env.get r) (ir.vregs r) → P) : P := by
@@ -8223,7 +8223,7 @@ private theorem classConst_sound {walk? : Option SpillWalkSpec} {k : Nat} {sp fr
     exact models ▸ Option.some.inj h
   | _ => cases h
 
-private theorem farRoom_sound {walk? : Option SpillWalkSpec} {k : Nat} {sp frameLo : Int} {v : SpillVal}
+theorem farRoom_sound {walk? : Option SpillWalkSpec} {k : Nat} {sp frameLo : Int} {v : SpillVal}
     {w : UInt64} (hMod : ValModelsOpt walk? k sp frameLo v w) (pos : 0 < farRoom v) :
     ACC_MEM_LO.toNat ≤ w.toNat ∧ w.toNat + farRoom v ≤ 2 ^ 64 := by
   have hAcc : ACC_MEM_LO.toNat = 0x400000000 := rfl
@@ -8367,7 +8367,7 @@ private theorem mem_sitesOfStmts {step want dst sym args rest} (hWant : want sym
 
 /-- All registers at a reached site are modeled together, including the
 pointer and length of a return buffer. -/
-private theorem reach_site_env {fcert scert p ec hs} {x : Input} {want : String → Bool}
+theorem reach_site_env {fcert scert p ec hs} {x : Input} {want : String → Bool}
     (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
     (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
     (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)

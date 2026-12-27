@@ -684,6 +684,15 @@ private partial def read (parent : String) (path : List Nat) (env : Env) :
     let xs ← [a, b].mapM (word env)
     endsWith ".erased" s!"{svm}sysSetReturnData {" ".intercalate (xs.map (·.1))}"
       s!"{lib}node_returnData {argList (xs.map (·.2))}"
+  | .letBind v (.externCall "sol_memcmp_" [.var a, .var b, .var n, .var r])
+      (.letBind v' (.ctor 0 [.erased, .erased]) (.cases s ((0, [x, y], body) :: _) none)) => do
+    unless v' == v && s == v do fail "a comparison in another shape"
+    let xs ← [a, b, n, r].mapM (word env)
+    let env' := (y, local' .erased) :: (x, local' .erased) :: env
+    let (t, q) ← enter parent (path ++ [0, 0, 1]) env' body
+    pure (s!"{svm}sysMemcmp {" ".intercalate (xs.map (·.1))} >>= fun _ =>\n{t}",
+      (s!"refine {lib}node_unitAnswer (by decide) _root_.rfl " ++
+        s!"({lib}compare_refusal _ _ _ _) ({lib}compare_call _ _ _ _) {argList (xs.map (·.2))} (fun _ => ?_)") :: q)
   | .letBind v (.externCall "sol_invoke_signed_c" [.var a1, .var a2, .var a3, .var a4, .var a5])
       (.letBind v' (.ctor 0 [.var r, .erased]) (.cases s ((0, [x, y], b) :: _) none)) => do
     unless v' == v && r == v && s == v do fail "a call in another shape"
@@ -695,7 +704,8 @@ private partial def read (parent : String) (path : List Nat) (env : Env) :
   | .letBind v (.externCall sym args@(_ :: _ :: _))
       (.letBind v' (.ctor 0 [.var r, .erased]) (.cases s ((0, [x, y], b) :: _) none)) => do
     let some (act, name) := [("sol_create_program_address", "sysCreateProgramAddress", "createAddress"),
-      ("sol_try_find_program_address", "sysTryFindProgramAddress", "findAddress")].lookup sym
+      ("sol_try_find_program_address", "sysTryFindProgramAddress", "findAddress"),
+      ("sol_get_return_data", "sysGetReturnData", "getReturn")].lookup sym
       | fail s!"the syscall {sym}"
     unless v' == v && r == v && s == v do fail s!"{sym} in another shape"
     let some vars := args.mapM (fun a => match a with | .var p => some p | _ => none)

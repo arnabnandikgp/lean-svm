@@ -499,13 +499,13 @@ private theorem header_words {order : CpiMarshalOrder} {L : CpiBufLayout} {progr
 
 /-- **One call whose tables the program writes**: it runs the same under the guard, and the rest of the run gets a
 state in which the accounts still hold. -/
-theorem call_then [GuardCode] {C : Clear} (covers : ∀ m inv, Seen cpiPriv m inv → C m inv)
+theorem call_then_visible [GuardCode] {C : Clear} (covers : ∀ m inv, Seen cpiPriv m inv → C m inv)
     {order : CpiMarshalOrder} {L : CpiBufLayout} {program : AccountView} {ix : ByteSlice} {accs : List AccountView}
     {t : SvmState} {lo hi : Ptr} {next : UInt64 → SolanaM Unit} (holds : Holds accs t) (fit : L.Fits lo hi)
     (sp : t.stackSp = lo) (hiCell : hi.toNat ≤ stackCell.toNat) (programIn : program ∈ accs)
     (entriesIn : ∀ e ∈ L.entries, e.1 ∈ accs) (viewsIn : ∀ a ∈ L.views, a ∈ accs)
-    (floor : AllocBound.frameTop callDepthCpi ≤ lo.toNat) (dataLow : lo.toNat ≤ ix.ptr.toNat)
-    (data : ix.ptr.toNat + ix.len.toNat ≤ stackCell.toNat)
+    (floor : AllocBound.frameTop callDepthCpi ≤ lo.toNat)
+    (data : SpanVis cpiPriv ix.ptr ix.len.toNat)
     (seeds : SeedsKept hi t.mem L.groups L.count)
     (rest : ∀ rc w, Holds accs w → w.stackSp = lo → w.cpiHandler = t.cpiHandler →
       (∀ x : Ptr, hi.toNat ≤ x.toNat → x.toNat < ACC_MEM_LO.toNat → w.mem x = t.mem x) →
@@ -554,7 +554,7 @@ theorem call_then [GuardCode] {C : Clear} (covers : ∀ m inv, Seen cpiPriv m in
     have header := header_words (by have := hi.toNat_lt; omega) wrote
     have seen : Seen cpiPriv u.mem (L.call.inv u) := by
       refine seen_of_spec (s := { t with stackSp := hi }) low spec (metasPtr := L.metasPtr) header.1 header.2
-        (by omega) (stackVis _ _ (by have := fit.metasBounds.1; omega) (by omega)) (stackVis _ _ (by omega) data) (input _ (holds.input _ programIn))
+        (by omega) (stackVis _ _ (by have := fit.metasBounds.1; omega) (by omega)) data (input _ (holds.input _ programIn))
         (fun e h => input _ (holds.input _ (entriesIn e h))) (fun a h => input _ (holds.input _ (viewsIn a h)))
         holds.slots (seeds u.mem fun a h _ => frame.outside a (.inr h))
     have kept : u.cpiHandler = t.cpiHandler := frame.handler
@@ -613,6 +613,34 @@ theorem call_then [GuardCode] {C : Clear} (covers : ∀ m inv, Seen cpiPriv m in
       have := rest rc w held (stackKept.trans frame.sp) wHandler fun x high low =>
         (untouched x high low).trans (frame.outside x (.inr high))
       rwa [wHandler] at this
+
+/-- **One call whose tables the program writes**: it runs the same under the guard, and the rest of the run gets a
+state in which the accounts still hold. -/
+theorem call_then [GuardCode] {C : Clear} (covers : ∀ m inv, Seen cpiPriv m inv → C m inv)
+    {order : CpiMarshalOrder} {L : CpiBufLayout} {program : AccountView} {ix : ByteSlice} {accs : List AccountView}
+    {t : SvmState} {lo hi : Ptr} {next : UInt64 → SolanaM Unit} (holds : Holds accs t) (fit : L.Fits lo hi)
+    (sp : t.stackSp = lo) (hiCell : hi.toNat ≤ stackCell.toNat) (programIn : program ∈ accs)
+    (entriesIn : ∀ e ∈ L.entries, e.1 ∈ accs) (viewsIn : ∀ a ∈ L.views, a ∈ accs)
+    (floor : AllocBound.frameTop callDepthCpi ≤ lo.toNat) (dataLow : lo.toNat ≤ ix.ptr.toNat)
+    (data : ix.ptr.toNat + ix.len.toNat ≤ stackCell.toNat)
+    (seeds : SeedsKept hi t.mem L.groups L.count)
+    (rest : ∀ rc w, Holds accs w → w.stackSp = lo → w.cpiHandler = t.cpiHandler →
+      (∀ x : Ptr, hi.toNat ≤ x.toNat → x.toNat < ACC_MEM_LO.toNat → w.mem x = t.mem x) →
+      next rc { w with cpiHandler := guardHandler C w.cpiHandler } =
+        setHandler (guardHandler C w.cpiHandler) (next rc w)) :
+    (marshalLayout order L program ix >>= fun _ =>
+        sysInvokeSignedC L.ixPtr L.infosPtr (UInt64.ofNat L.views.length) L.groups L.count >>= next)
+        { t with cpiHandler := guardHandler C t.cpiHandler } =
+      setHandler (guardHandler C t.cpiHandler) ((marshalLayout order L program ix >>= fun _ =>
+        sysInvokeSignedC L.ixPtr L.infosPtr (UInt64.ofNat L.views.length) L.groups L.count >>= next) t) := by
+  refine call_then_visible covers holds fit sp hiCell programIn entriesIn viewsIn floor ?_ seeds rest
+  intro off h no
+  have : (ix.ptr + UInt64.ofNat off).toNat = ix.ptr.toNat + off :=
+    u64_add_ofNat_toNat_noWrap (by have := stackCell.toNat_lt; omega)
+  rcases no with frames | cell
+  · omega
+  · have := cell.2.1
+    omega
 
 end LeanSVM.Verify.CpiSafeRaw
 

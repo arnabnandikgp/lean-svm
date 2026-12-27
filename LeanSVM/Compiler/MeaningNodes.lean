@@ -351,6 +351,76 @@ theorem node_answer {sym : String} {act : SolanaM UInt64} (hx : externOk sym = t
     simp only [denote, denoteR, Meaning.R.out, R.bind, hr, rhsR_ctor, R.ofM, atoms, atom, hk, scrutinee,
       denoteAlts, beq_self_eq_true, ↓reduceIte, bindL, Option.map_some]
 
+/-- A unit result erases the constructor field even though the host returns zero. -/
+theorem node_unitAnswer {sym : String} {act : SolanaM Unit} (hx : externOk sym = true)
+    {args : List MonoAtom} {xs : List MonoVal} {t : UInt64 × UInt64 × UInt64 × UInt64 × UInt64}
+    (hargs : sysArgs xs = some t)
+    (href : ∀ (mc : MonoMach), refusal sym xs mc
+      = match act (SvmState.ofMemMeta mc.mem mc.host) with
+      | .err c s => some (c, ⟨s.mem, s.toMeta⟩)
+      | .ok _ _ => none)
+    (hsem : ∀ (mc : MonoMach),
+      LeanSVM.Compiler.CompileProofs.solanaSyscallSem.call sym t mc.mem mc.host
+      = match act (SvmState.ofMemMeta mc.mem mc.host) with
+      | .ok _ s => some (0, s.mem, s.toMeta)
+      | .err _ _ => none)
+    {v x y : MonoVar} {f : Unit → SolanaM α}
+    {Rs : List (Nat × List MonoVar × MonoCode)} (ha : atoms l args = some xs)
+    (h : ∀ mc', denote m ro call B
+      ((y, .erased) :: (x, .erased) :: (v, .ctor 0 [.erased, .erased]) :: (v, .scalar 0) :: l) J mc'
+        = liftStep enc (f ()) mc') :
+    denote m ro call (.letBind v (.externCall sym args)
+        (.letBind v (.ctor 0 [.erased, .erased]) (.cases v ((0, [x, y], B) :: Rs) none))) l J mc
+      = liftStep enc (SolanaM.bind act f) mc := by
+  have hev : evalAtoms ⟨look l, []⟩ args = atoms l args := atoms_eq (e := ⟨look l, []⟩) (l := l) rfl args
+  have href := href mc
+  have hsem := hsem mc
+  cases hs : act (SvmState.ofMemMeta mc.mem mc.host) with
+  | err c s =>
+    rw [hs] at href
+    have hr : denoteRhsR m ro call l (.externCall sym args) mc = some (.refused c ⟨s.mem, s.toMeta⟩) := by
+      simp only [denoteRhsR, hx, Bool.true_eq_false, ite_false, ha, href]
+    simp only [denote, denoteR, Meaning.R.out, R.bind, hr, liftStep, SolanaM.bind, hs, Option.map_some,
+      Out.erase]
+  | ok w s =>
+    cases w
+    rw [hs] at href hsem
+    have hr : denoteRhsR m ro call l (.externCall sym args) mc
+        = some (.done (.scalar 0) ⟨s.mem, s.toMeta⟩) := by
+      simp only [denoteRhsR, hx, Bool.true_eq_false, ite_false, ha, href, evalRhs, hev, hargs, hsem]
+    have h' := h ⟨s.mem, s.toMeta⟩
+    have hR : liftStep enc (SolanaM.bind act f) mc = liftStep enc (f ()) ⟨s.mem, s.toMeta⟩ := by
+      simp only [liftStep, SolanaM.bind, hs, SvmState.ofMemMeta_toMeta]
+    rw [hR, ← h']
+    simp only [denote, denoteR, Meaning.R.out, R.bind, hr, rhsR_ctor, R.ofM, atoms, atom, look, scrutinee,
+      denoteAlts, beq_self_eq_true, ↓reduceIte, bindL, Option.map_some]
+
+theorem getReturn_refusal (a n b : UInt64) (mc : MonoMach) :
+    refusal "sol_get_return_data" [.scalar a, .scalar n, .scalar b] mc
+      = match sysGetReturnData a n b (SvmState.ofMemMeta mc.mem mc.host) with
+      | .err e s => some (e, ⟨s.mem, s.toMeta⟩)
+      | .ok _ _ => none := rfl
+
+theorem getReturn_call (a n b : UInt64) (mc : MonoMach) :
+    LeanSVM.Compiler.CompileProofs.solanaSyscallSem.call "sol_get_return_data" (a, n, b, 0, 0) mc.mem mc.host
+      = match sysGetReturnData a n b (SvmState.ofMemMeta mc.mem mc.host) with
+      | .ok w s => some (w, s.mem, s.toMeta)
+      | .err _ _ => none := rfl
+
+theorem compare_refusal (a b n r : UInt64) (mc : MonoMach) :
+    refusal "sol_memcmp_" [.scalar a, .scalar b, .scalar n, .scalar r] mc
+      = match sysMemcmp a b n r (SvmState.ofMemMeta mc.mem mc.host) with
+      | .err e s => some (e, ⟨s.mem, s.toMeta⟩)
+      | .ok _ _ => none := rfl
+
+theorem compare_call (a b n r : UInt64) (mc : MonoMach) :
+    LeanSVM.Compiler.CompileProofs.solanaSyscallSem.call "sol_memcmp_" (a, b, n, r, 0) mc.mem mc.host
+      = match sysMemcmp a b n r (SvmState.ofMemMeta mc.mem mc.host) with
+      | .ok _ s => some (0, s.mem, s.toMeta)
+      | .err _ _ => none := by
+  simp only [CompileProofs.solanaSyscallSem]
+  cases sysMemcmp a b n r (SvmState.ofMemMeta mc.mem mc.host) <;> rfl
+
 /-- `node_answer` for a syscall that writes a sysvar to an address. -/
 theorem node_sysvar {sym : String} {act : UInt64 → SolanaM UInt64} (hx : externOk sym = true)
     (href : ∀ (p : UInt64) (mc : MonoMach), refusal sym [.scalar p] mc

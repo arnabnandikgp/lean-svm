@@ -95,12 +95,13 @@ def bindL (l : Vars) : List MonoVar → List MonoVal → Option Vars
   | p :: ps, x :: xs => bindL ((p, x) :: l) ps xs
   | _, _ => none
 
-/-- The two syscalls that read memory have no meaning yet. -/
+/-- The interpreter still excludes the hashing syscall. -/
 def externOk (sym : String) : Bool := !(sym == "sol_sha256")
 
 /-- The syscalls that can be refused. -/
 def refusalSyms : List String := ["sol_set_return_data", "sol_get_clock_sysvar", "sol_get_rent_sysvar",
-  "sol_create_program_address", "sol_try_find_program_address", "sol_invoke_signed_c"]
+  "sol_create_program_address", "sol_try_find_program_address", "sol_invoke_signed_c",
+  "sol_get_return_data", "sol_memcmp_"]
 
 /-- When a syscall of `refusalSyms` answers an error: exactly when the source action does. The only
     way to `Out.refused`. -/
@@ -125,6 +126,14 @@ def refusal (sym : String) (args : List MonoVal) (mc : MonoMach) : Option (UInt6
     | .ok _ _ => none
   | "sol_try_find_program_address", [.scalar a, .scalar b, .scalar c, .scalar d, .scalar e] =>
     match sysTryFindProgramAddress a b c d e (SvmState.ofMemMeta mc.mem mc.host) with
+    | .err c s => some (c, ⟨s.mem, s.toMeta⟩)
+    | .ok _ _ => none
+  | "sol_get_return_data", [.scalar buf, .scalar len, .scalar producer] =>
+    match sysGetReturnData buf len producer (SvmState.ofMemMeta mc.mem mc.host) with
+    | .err c s => some (c, ⟨s.mem, s.toMeta⟩)
+    | .ok _ _ => none
+  | "sol_memcmp_", [.scalar a, .scalar b, .scalar len, .scalar result] =>
+    match sysMemcmp a b len result (SvmState.ofMemMeta mc.mem mc.host) with
     | .err c s => some (c, ⟨s.mem, s.toMeta⟩)
     | .ok _ _ => none
   | "sol_invoke_signed_c", [.scalar ix, .scalar infos, .scalar n, .scalar seeds, .scalar m] =>
@@ -657,6 +666,22 @@ theorem refusal_trap {e : MonoEnv} {l : Vars} (hA : Agrees e l) {sym : String} {
     split at hr
     · rename_i c s hs
       have hn : LeanSVM.Compiler.CompileProofs.solanaSyscallSem.call "sol_try_find_program_address" (a, b, d, f, g)
+          mc.mem mc.host = none := by
+        simp only [LeanSVM.Compiler.CompileProofs.solanaSyscallSem, hs]
+      simp only [evalRhs, he, sysArgs, hn]
+    · cases hr
+  · rename_i a n b _
+    split at hr
+    · rename_i c s hs
+      have hn : LeanSVM.Compiler.CompileProofs.solanaSyscallSem.call "sol_get_return_data" (a, n, b, 0, 0)
+          mc.mem mc.host = none := by
+        simp only [LeanSVM.Compiler.CompileProofs.solanaSyscallSem, hs]
+      simp only [evalRhs, he, sysArgs, hn]
+    · cases hr
+  · rename_i a b n r _
+    split at hr
+    · rename_i c s hs
+      have hn : LeanSVM.Compiler.CompileProofs.solanaSyscallSem.call "sol_memcmp_" (a, b, n, r, 0)
           mc.mem mc.host = none := by
         simp only [LeanSVM.Compiler.CompileProofs.solanaSyscallSem, hs]
       simp only [evalRhs, he, sysArgs, hn]

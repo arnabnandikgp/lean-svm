@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 lake build cert-diagnostics lean-svm Examples.CertificateCases LeanSVM.Svm.CertSyscallProg \
   LeanSVM.Compiler.MeaningTcb LeanSVM.Svm.ElfStepBridge Tests.ReturnWindow Tests.ReplayBatch \
-  LeanSVM.Verify.CheckedTransfer Tests.FourSeedTable Tests.ReplyCheck Tests.LogData Tests.OutputStatement Tests.ForwardPieces
+  LeanSVM.Verify.CheckedTransfer Tests.FourSeedTable Tests.ReplyCheck Tests.ReplySites Tests.LogData Tests.OutputStatement Tests.ForwardPieces
 out=$(mktemp -d .lake/build/diagnostics.XXXXXX)
 echo "Diagnostic evidence in $out"
 bin=.lake/build/bin
@@ -44,8 +44,8 @@ if [[ $rc != 1 ]] || ! grep -Fq 'is not shown to read only memory the program ma
   cat "$out/invoke.kernel"
   exit 1
 fi
-probe "$example" readReply 2
-grep -Fq 'unsupported sol_get_return_data ' "$out/readReply.log"
+probe "$example" readReply 0
+grep -Fq 'bytes=464 sha256=e8104be01fde3b92ff169d7c552aeafdec255b6cc7fb31270531e3f1d14249e9' "$out/readReply.log"
 lake env "$bin/lean-svm" build "$example" "$example.binaryEvent" -o "$out/event.so"
 probe "$example" binaryEvent 2 "$out/event.so"
 grep -Fq 'unsupported sol_log_data ' "$out/binaryEvent.log"
@@ -54,19 +54,13 @@ if lake env "$bin/lean-svm" certify "$example" "$example.binaryEvent" --so "$out
   exit 1
 fi
 grep -Fq 'Strict lowering certification failed' "$out/binaryEvent.kernel"
-probe "$example" compare 2
+probe "$example" compare 0
 grep -Fxq 'ok strict' "$out/compare.log"
-grep -Fq 'unsupported sol_memcmp_ ' "$out/compare.log"
 # A lowering-only change must leave the original compatibility ELF intact.
 grep -Fq 'bytes=472 sha256=500fe8f22acef40813c1f2781d283ea280fbf09d23d7d01d3209a7e9f8355914' "$out/compare.log"
-if lake env "$bin/lean-svm" certify "$example" "$example.compare" --kernel-proof >"$out/compare.kernel" 2>&1; then
-  echo "Unexpected proof for comparison. Review the supported-call boundary." >&2
-  exit 1
-fi
-grep -Fq 'kernel-proof FAIL (Examples.CertificateCases.compare): unsupported syscall' "$out/compare.kernel"
 probe "$example" helper 0
 grep -Fxq 'ok cell.spill' "$out/helper.log"
-for fn in returned helperReturn; do
+for fn in returned helperReturn readReply compare; do
   lake env "$bin/lean-svm" build "$example" "$example.$fn" --certify -o "$out/$fn.so"
   probe "$example" "$fn" 0 "$out/$fn.so"
   for stage in strict cell.spill cell.host emitted.spill emitted.host; do

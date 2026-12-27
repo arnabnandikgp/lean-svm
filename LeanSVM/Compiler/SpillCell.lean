@@ -297,6 +297,7 @@ def syscallKeepsCell (spHi : Int) (env : SpillEnv) (sym : String) (args : Array 
     | _ => false
   match sym with
   | "sol_log_64_" | "sol_log_compute_units_" | "sol_set_return_data" => true
+  | "sol_memcmp_" => cellSpan spHi (a 3) 4
   | "sol_memset_" => upTo 2 fun n => cellSpan spHi (a 0) n
   | "sol_get_clock_sysvar" => cellSpan spHi (a 0) 40
   | "sol_get_rent_sysvar" => cellSpan spHi (a 0) 24
@@ -464,6 +465,15 @@ theorem solanaSyscallSem_keeps_cell {sp spHi frameLo : Int} {env : SpillEnv} {sy
     cases hSys
     rfl
   · exact congrFun (setReturnData_keeps_mem hSys) a
+  · have out : Away (evalCallArgs ir args).2.2.2.1 4 a := e4 ▸ away 3 4 hOk
+    simp only [CompileProofs.solanaSyscallSem] at hSys
+    obtain ⟨s', hR, rfl⟩ := unit_some hSys
+    unfold sysMemcmp at hR
+    split at hR
+    · cases hR
+    · cases hR
+      rw [CompileProofs.svmState_writeU32_eq_storeBytes]
+      exact storeBytes_eq_outside _ _ .b4 _ a fun _ hj => out.ne hj
   · obtain ⟨n, le, ok⟩ := bounded 2 _ hOk
     simp only [CompileProofs.solanaSyscallSem] at hSys
     obtain ⟨s', hR, rfl⟩ := unit_some hSys
