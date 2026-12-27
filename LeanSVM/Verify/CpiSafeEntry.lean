@@ -234,7 +234,7 @@ theorem parsed_account {specs : List SerializedAccSpec} {ixLen : UInt64} {s : Sv
     exact Nat.le_add_right _ _
 
 /-- Two parsed accounts that are not duplicates lie apart: each with its room to grow. -/
-private theorem parsed_apart {specs : List SerializedAccSpec} {ixLen : UInt64} {s t : SvmState}
+theorem parsed_apart {specs : List SerializedAccSpec} {ixLen : UInt64} {s t : SvmState}
     (valid : ValidSerializedInput s ACC_MEM_LO specs ixLen) {i j : Nat} (hi : i < specs.length)
     (hj : j < specs.length) (freshI : dupAt specs i = false) (freshJ : dupAt specs j = false)
     (slots : t.callerSlots = callerSlotsOfSpecs ACC_MEM_LO specs) :

@@ -85,6 +85,19 @@ private def cells (raw : Program) : IO Bool := do
         for b in f.blocks do
           unless spillNodeBlock sc p u d fc f b do
             IO.println s!"rejected spill function={u} block={b.id}"
+            if let some e := lookupKey fc.blocks b.id then
+              let mut state : SpillState := (e, blockWritten fc b.id, !sc.useAccWalk || b.id ∈ d.clean)
+              let mut rejected := false
+              for i in [:b.stmts.size] do
+                let stmt := b.stmts[i]!
+                let some next := spillNodeRun sc p u d f state [stmt] | do
+                  IO.println s!"rejected spill step={i} instruction={repr stmt}"
+                  IO.println s!"  block entry {repr e.entries}"
+                  rejected := true
+                  break
+                state := next
+              if !rejected then
+                IO.println s!"rejected spill exit {repr b.term}"
             for s in b.stmts do
               if let .syscall _ sym _ := s then
                 IO.println s!"  block contains syscall={sym}"

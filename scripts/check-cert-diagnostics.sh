@@ -33,8 +33,17 @@ if lake env "$bin/cert-diagnostics" "$upstream" "$upstream.returnDataEntry" /dev
 fi
 grep -Fq 'supplied ELF differs' "$out/different.log" || { cat "$out/different.log"; exit 1; }
 
-probe "$upstream" invokeEntry 2
-grep -Fq 'unsupported sol_invoke_signed_c ' "$out/invokeEntry.log"
+# The invoke syscall has a proof rule. This fixture still lacks a
+# proof of the bytes it passes to the called program.
+probe "$upstream" invokeEntry 0
+grep -Fxq 'ok kernel.extern' "$out/invokeEntry.log"
+rc=0
+lake env "$bin/lean-svm" certify "$upstream" "$upstream.invokeEntry" --kernel-proof --jobs 1 \
+  >"$out/invoke.kernel" 2>&1 || rc=$?
+if [[ $rc != 1 ]] || ! grep -Fq 'is not shown to read only memory the program may show' "$out/invoke.kernel"; then
+  cat "$out/invoke.kernel"
+  exit 1
+fi
 probe "$example" readReply 2
 grep -Fq 'unsupported sol_get_return_data ' "$out/readReply.log"
 lake env "$bin/lean-svm" build "$example" "$example.binaryEvent" -o "$out/event.so"
