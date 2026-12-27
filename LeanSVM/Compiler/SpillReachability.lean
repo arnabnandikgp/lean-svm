@@ -7329,7 +7329,7 @@ def SyscallRodataOk (scert : SpillProgCert) (p : Program) (x : Input) : Prop :=
   (scert.allocLo.isSome = true ∧ ∀ f dst sym args ss ir env,
     IRReach p x f (.stmts (.syscall dst sym args :: ss)) ir env →
     sym ∈ ["sol_log_64_", "sol_log_compute_units_", "sol_get_clock_sysvar", "sol_get_rent_sysvar",
-      "sol_create_program_address", "sol_try_find_program_address"])
+      "sol_create_program_address", "sol_try_find_program_address", "sol_set_return_data"])
 /-- A clock or rent pointer the spill check passed lies in the stack region or above it. -/
 private theorem sysvarPtr_lo {allocLo : Option Int} {sp spLo spHi frameLo : Int}
     {anc all written : List (Int × Int)} {v : SpillVal} {w : UInt64} {n : Nat}
@@ -7413,10 +7413,12 @@ private theorem syscall_mirror {fcert ec hs scert p} {x : Input} {walk? : Option
     rw [keeps _ (by omega)]
     exact hMir i hi
   simp only [List.mem_cons, List.not_mem_nil, or_false] at allowed
-  rcases allowed with rfl | rfl | rfl | rfl | rfl | rfl
-  rotate_right 2
+  rcases allowed with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rotate_right 3
   · exact pda (.inl rfl)
   · exact pda (.inr rfl)
+  · rw [setReturnData_keeps_mem hSys]
+    exact hMir
   · simp only [CompileProofs.solanaSyscallSem, sysLog64] at hSys
     cases hSys
     exact hMir
@@ -8127,8 +8129,9 @@ private theorem mem_sitesOfStmts {step want dst sym args rest} (hWant : want sym
       simp only [List.cons_append, sitesOfStmts, first]
       exact List.mem_append_right _ (mem_sitesOfStmts hWant hNil hCons more)
 
-/-- At a host call that is reached, a register with room at its site points into the input, with that room. -/
-theorem reach_site_facts {fcert scert p ec hs} {x : Input} {want : String → Bool}
+/-- All registers at a reached site are modeled together, including the
+pointer and length of a return buffer. -/
+private theorem reach_site_env {fcert scert p ec hs} {x : Input} {want : String → Bool}
     (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
     (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
     (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
@@ -8140,12 +8143,9 @@ theorem reach_site_facts {fcert scert p ec hs} {x : Input} {want : String → Bo
     (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
     {f fc d saved D dst sym args ss ir env}
     (hr : ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: ss)) ir env)
-    (hWant : want sym = true) (r : VReg) :
-    (0 < siteRoom (spillSites fcert ec hs x.initStackSp.toNat scert p want) (dst, sym, args) r →
-      ACC_MEM_LO.toNat ≤ (ir.vregs r).toNat ∧ (ir.vregs r).toNat +
-        siteRoom (spillSites fcert ec hs x.initStackSp.toNat scert p want) (dst, sym, args) r ≤ 2 ^ 64) ∧
-    ∀ n, siteConst (spillSites fcert ec hs x.initStackSp.toNat scert p want) (dst, sym, args) r = some n →
-      (ir.vregs r).toNat = n := by
+    (hWant : want sym = true) :
+    ∃ e, ((dst, sym, args), e) ∈ spillSites fcert ec hs x.initStackSp.toNat scert p want ∧
+      SpillEnvModels (ir.stackPtr.toNat : Int) scert.frameLo e ir walk? false := by
   obtain ⟨u, sfc, _, _, hu, hFu, _, _, hHas, _, _, env', w, clean, _, hMod, _, _, _, b, hb, pre, start, hAt, hStart,
       hPre⟩ :=
     reach_spill_models_with walk? hWalk hLay hCert hSpLo hSpHi hProg
@@ -8177,13 +8177,34 @@ theorem reach_site_facts {fcert scert p ec hs} {x : Input} {want : String → Bo
     rw [hAt]
     exact mem_sitesOfStmts hWant (run := runSpillStmtsWith (frameOps fcert ec hs scert p) scert u _ _ f.stackAllocBytes)
       (fun _ => rfl) (fun _ _ _ => rfl) hPre
-  have models : ∃ k, ValModelsOpt walk? k (ir.stackPtr.toNat : Int) scert.frameLo (env'.get r) (ir.vregs r) := by
-    cases walk? with
-    | none => exact ⟨0, hMod.2 r⟩
-    | some ws =>
-      obtain ⟨_, _, _, k, _, _, hRegs⟩ := hMod
-      exact ⟨k, hRegs r⟩
-  obtain ⟨k, model⟩ := models
+  refine ⟨env', found, ?_⟩
+  cases walk? with
+  | none => exact hMod
+  | some ws =>
+    obtain ⟨_, _, extra, k, _, bound, hRegs⟩ := hMod
+    exact ⟨rfl, by simp, extra, k, trivial, bound, hRegs⟩
+
+/-- At a host call that is reached, a register with room at its site points into the input, with that room. -/
+theorem reach_site_facts {fcert scert p ec hs} {x : Input} {want : String → Bool}
+    (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hProg : checkSpillProgFrame fcert ec hs x.initStackSp.toNat scert p = true)
+    (hPrivEq : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hInit : SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
+    (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
+    {f fc d saved D dst sym args ss ir env}
+    (hr : ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: ss)) ir env)
+    (hWant : want sym = true) (r : VReg) :
+    (0 < siteRoom (spillSites fcert ec hs x.initStackSp.toNat scert p want) (dst, sym, args) r →
+      ACC_MEM_LO.toNat ≤ (ir.vregs r).toNat ∧ (ir.vregs r).toNat +
+        siteRoom (spillSites fcert ec hs x.initStackSp.toNat scert p want) (dst, sym, args) r ≤ 2 ^ 64) ∧
+    ∀ n, siteConst (spillSites fcert ec hs x.initStackSp.toNat scert p want) (dst, sym, args) r = some n →
+      (ir.vregs r).toNat = n := by
+  obtain ⟨env', found, regs⟩ := reach_site_env walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero hr hWant
+  refine with_envModels_reg_val regs r fun k model => ?_
   refine ⟨fun pos => ?_, fun n h => classConst_sound model (siteConst_mem found h)⟩
   have le : siteRoom (spillSites fcert ec hs x.initStackSp.toNat scert p want) (dst, sym, args) r ≤
       farRoom (env'.get r) := by
@@ -8191,6 +8212,78 @@ theorem reach_site_facts {fcert scert p ec hs} {x : Input} {want : String → Bo
     exact beq_self_eq_true _
   have := farRoom_sound model (Nat.lt_of_lt_of_le pos le)
   omega
+
+/-- Return data with a statically known length, within the allocation region.
+The lower end excludes every frame. The upper end is exclusive of the
+counter used to model stack allocation. Both arguments must be present. -/
+def returnWindow (floor : Nat) (site : HostCall × SpillEnv) : Bool :=
+  let args := site.1.2.2
+  match args[0]?, args[1]? with
+  | some ptr, some len =>
+    match site.2.get ptr, site.2.get len with
+    | .regionPtr bl bh l h, .const n =>
+      decide (bl ≤ l ∧ h + n.toNat ≤ bh ∧ (floor : Int) ≤ 0x200001000 + l ∧
+        0x200001000 + h + n.toNat ≤ (stackCell.toNat : Int))
+    | _, _ => false
+  | _, _ => false
+
+def isReturn (sym : String) : Bool := sym == "sol_set_return_data"
+
+def checkReturnSites (layout : FrameLayoutCert) (ec : FuncCert) (hs : List FuncCert) (sp : Int)
+    (scert : SpillProgCert) (p : Program) : Bool :=
+  (spillSites layout ec hs sp scert p isReturn).all (returnWindow (AllocBound.frameTop layout.maxDepth))
+
+private theorem returnWindow_sound {floor : Nat} {call : HostCall} {e : SpillEnv} {ir : IRState}
+    {walk? : Option SpillWalkSpec} {frameLo : Int}
+    (valid : returnWindow floor (call, e) = true)
+    (regs : ∀ r, ∃ k, ValModelsOpt walk? k (ir.stackPtr.toNat : Int) frameLo (e.get r) (ir.vregs r)) :
+    floor ≤ (evalCallArgs ir call.2.2).1.toNat ∧
+    (evalCallArgs ir call.2.2).1.toNat + (evalCallArgs ir call.2.2).2.1.toNat ≤ stackCell.toNat := by
+  unfold returnWindow at valid
+  dsimp only at valid
+  split at valid
+  · rename_i ptr len hp hl
+    obtain ⟨_, p⟩ := regs ptr
+    obtain ⟨_, n⟩ := regs len
+    split at valid
+    · rename_i bl bh l h value ep en
+      rw [ep] at p
+      rw [en] at n
+      have addr : (SpillVal.regionPtr bl bh l h).Models ir.stackPtr.toNat frameLo (ir.vregs ptr) := by
+        cases walk? <;> exact p
+      have size : ir.vregs len = value := by cases walk? <;> exact n
+      have first := evalCallArgs_fst ir hp
+      have second : (evalCallArgs ir call.2.2).2.1 = ir.vregs len := by
+        obtain ⟨hsz, at_⟩ := Array.getElem?_eq_some_iff.mp hl
+        simp only [evalCallArgs, hsz, ↓reduceDIte, at_]
+      rw [first, second, size]
+      simp only [SpillVal.Models, spillAddr] at addr
+      simp only [decide_eq_true_eq] at valid
+      omega
+    · exact Bool.noConfusion valid
+  · exact Bool.noConfusion valid
+
+/-- The compiler cannot substitute an input pointer or an arbitrary stack
+address for a checked return buffer at a reachable call. -/
+theorem reach_return_window {fcert scert p ec hs} {x : Input}
+    (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hProg : checkSpillProgFrame fcert ec hs x.initStackSp.toNat scert p = true)
+    (hPrivEq : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hInit : SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
+    (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
+    {f fc d saved D dst args ss ir env}
+    (hr : ReachD p ec hs x f fc d saved D (.stmts (.syscall dst "sol_set_return_data" args :: ss)) ir env)
+    (checked : checkReturnSites fcert ec hs x.initStackSp.toNat scert p = true) :
+    AllocBound.frameTop fcert.maxDepth ≤ (evalCallArgs ir args).1.toNat ∧
+    (evalCallArgs ir args).1.toNat + (evalCallArgs ir args).2.1.toNat ≤ stackCell.toNat := by
+  obtain ⟨e, found, models⟩ := reach_site_env (want := isReturn)
+    walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero hr rfl
+  exact returnWindow_sound (ir := ir) (List.all_eq_true.mp checked _ found) (fun r =>
+    with_envModels_reg_val models r fun k reg => ⟨k, reg⟩)
 
 /-- The buffers of an accepted program with `alloc` lie between the frames and the stack cell, and every spill slot
 lies below them. -/

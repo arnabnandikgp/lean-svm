@@ -287,12 +287,25 @@ private theorem call_twin {sym : String} (allowed : sym ∈ staticHostSyscalls)
           rw [ite_eq_right c, ite_eq_right d]
           exact congrArg (fun md => some ((0 : UInt64), _, md)) (meta_ h)
 
-private theorem host_twin {sym : String} (allowed : sym ∈ staticHostSyscalls ++ pdaSyscalls)
+private theorem host_twin {sym : String} (allowed : sym ∈ staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data"])
     {args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64} {m1 m2 : UInt64 → UInt8} {env env' : SvmMeta} {rv : UInt64}
     {mem1 : UInt64 → UInt8} (reads : PdaWitness.isPdaSym sym = true → SameReads args env m1 m2)
+    (ret : sym = "sol_set_return_data" →
+      (SvmState.ofMemMeta m1 env).readBytes args.1 args.2.1.toNat =
+      (SvmState.ofMemMeta m2 env).readBytes args.1 args.2.1.toNat)
     (run : solanaSyscallSem.call sym args m1 env = some (rv, mem1, env')) :
     ∃ mem2, solanaSyscallSem.call sym args m2 env = some (rv, mem2, env') ∧
       ∀ a, mem1 a = mem2 a ∨ (mem1 a = m1 a ∧ mem2 a = m2 a) := by
+  rcases List.mem_append.1 allowed with allowed | result
+  case inr =>
+    obtain rfl := List.mem_singleton.mp result
+    have same := ret rfl
+    by_cases bad : (decide (args.2.1 > MAX_RETURN_DATA) || (args.2.1 != 0 && args.1 == 0)) = true
+    · simp only [solanaSyscallSem, sysSetReturnData, bad, ite_true] at run
+      cases run
+    · simp only [solanaSyscallSem, sysSetReturnData, bad, Bool.false_eq_true, ite_false, ← same] at run ⊢
+      cases run
+      exact ⟨m2, rfl, fun _ => .inr ⟨rfl, rfl⟩⟩
   rcases List.mem_append.1 allowed with static | pda
   · exact call_twin static run
   have pda : PdaWitness.isPdaSym sym = true := by
@@ -507,12 +520,16 @@ private theorem Tracked.of_reach {first c : IRCursor} (start : Tracked p ec hs x
 
 /-- No statement but `alloc`, and no syscall, touches the cell, at any cursor of the run. -/
 private theorem cellClean_of_admissible (allocates : p.allocates = true)
-    (host : hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls) p = true)
+    (host : hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls ++ ["sol_set_return_data"]) p = true)
     (calls : ∀ f fc d saved D sym dst args rest (st : IRState) (env : Host),
       ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: rest)) st env →
       (∀ a, ActiveAndSaved fc st.stackPtr saved a → x.privateRegion a) →
       PdaWitness.isPdaSym sym = true → ∀ m, MemAgreeOutside (CellByte p.allocates) st.mem m →
-      SameReads (evalCallArgs st args) env st.mem m) : CellClean p x := by
+      SameReads (evalCallArgs st args) env st.mem m)
+    (returns : ∀ f fc d saved D dst args rest (st : IRState) (env : Host),
+      ReachD p ec hs x f fc d saved D (.stmts (.syscall dst "sol_set_return_data" args :: rest)) st env →
+      LowerSyscallFraming.BytesVisible (CellByte p.allocates)
+        (evalCallArgs st args).1 (evalCallArgs st args).2.1.toNat) : CellClean p x := by
   have start : ∀ blk, findBlock? p.entry.blocks.toList 0 = some blk → Tracked p ec hs x (initCursor p x blk) := by
     intro blk found
     have sp : (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata).stackPtr =
@@ -555,7 +572,13 @@ private theorem cellClean_of_admissible (allocates : p.allocates = true)
       have allowed := syscall_sym_mem_of_hasOnlySyscallsIn host irReach
       obtain ⟨_, run', _⟩ := host_twin allowed (m2 := mem)
         (fun pda => calls _ _ _ _ _ _ _ _ _ _ _ reach (fun a h => priv a (active a h)) pda mem
-          (fun a ha => agree a ha)) run
+          (fun a ha => agree a ha))
+        (by
+          intro hret
+          subst sym
+          exact LowerSyscallFraming.readBytes_agree _ (SvmState.ofMemMeta c.st.mem c.env)
+            (SvmState.ofMemMeta mem c.env) _ _ (fun a ha => agree a ha)
+            (returns _ _ _ _ _ _ _ _ _ _ reach)) run
       rw [run'] at none_
       cases none_
   obtain ⟨fc, d, saved, D, _, _, _, _, _, _, _, reach, active⟩ :=
@@ -568,7 +591,13 @@ private theorem cellClean_of_admissible (allocates : p.allocates = true)
   obtain ⟨mem'', run', same⟩ := host_twin allowed (m2 := c.st.mem) (fun pda passes =>
     have reads := calls _ _ _ _ _ _ _ _ _ _ _ reach (fun a h => dirty a (active a h)) pda mem
       (fun a ha => agree a ha) passes
-    ⟨reads.1.symm, reads.2.symm⟩) run
+    ⟨reads.1.symm, reads.2.symm⟩)
+    (by
+      intro hret
+      subst sym
+      exact (LowerSyscallFraming.readBytes_agree _ (SvmState.ofMemMeta c.st.mem c.env)
+            (SvmState.ofMemMeta mem c.env) _ _ (fun a ha => agree a ha)
+        (returns _ _ _ _ _ _ _ _ _ _ reach)).symm) run
   refine ⟨mem'', run', fun a ha => ?_, fun a ha => ?_⟩
   · rcases same a with e | ⟨old, new⟩
     · exact e.symm
@@ -659,7 +688,7 @@ theorem cellClean_of_check {target optProg : Program} (k : RawCellCheck target) 
     have checks : PdaWitness.checkPdaArgs (spillSites k.frame (noSpill k.norm.entry)
         (k.norm.helpers.toList.map noSpill) xr.initStackSp.toNat k.spill k.norm PdaWitness.isPdaSym) k.norm = true := by
       rw [spEq]
-      refine (Bool.or_eq_true _ _ |>.mp host.2).resolve_left fun static => ?_
+      refine (Bool.or_eq_true _ _ |>.mp host.2.1).resolve_left fun static => ?_
       have mem := syscall_sym_mem_of_hasOnlySyscallsIn static (reach_to_irReach reach.toReach)
       simp only [PdaWitness.isPdaSym, Bool.or_eq_true, beq_iff_eq] at pda
       rcases pda with rfl | rfl
@@ -681,7 +710,13 @@ theorem cellClean_of_check {target optProg : Program} (k : RawCellCheck target) 
     exact ⟨pair.1, LowerSyscallFraming.readBytes_agree _ (SvmState.ofMemMeta st.mem env) (SvmState.ofMemMeta m env)
       _ 32 agree pair.2⟩
   have clean : CellClean k.norm xr :=
-    cellClean_of_admissible admissible rfl k.hArity k.hAllocates host.1.2 calls
+    cellClean_of_admissible admissible rfl k.hArity k.hAllocates host.1.2 calls (by
+      intro f fc d saved D dst args rest st env reach
+      obtain ⟨walk?, hWalk, hInit⟩ := exists_initSpill (p := k.norm) (scert := k.spill) (x := xr) k.hParams k.hEnv
+        valid ptr memory
+      obtain ⟨low, high⟩ := reach_return_window walk? hWalk k.hLayout k.hFrames lo hi
+        (spEq ▸ k.hSpill) rfl hInit (fun _ => zero) reach (by rw [spEq]; exact host.2.2)
+      exact return_visible (fun _ h => .inr h.2.1) low high)
   exact cellClean_of_normal k.hNorm ⟨clean.statements, clean.syscalls, clean.refusals⟩ allocates k.hAllocates
 
 /-- `HostSafePriv` of the emitted program of a program with `alloc`, at a top-level input. -/
