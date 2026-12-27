@@ -32,6 +32,9 @@ structure SpillProgCert where
   useAccWalk : Bool := false
   /-- The floor of the `alloc` buffers, as an offset from the entry frame's `r10` (`spillAllocVal`). -/
   allocLo : Option Int := none
+  /-- The bytes of buffers each block of each function may still take, with `allocLo`: untrusted data that the
+      checker tests against the program (`AllocBound.verifyAllocCert`). -/
+  need : AllocBound.AllocCert := ⟨#[], []⟩
   deriving Repr, BEq, Inhabited
 def lookupKey {α β : Type} [BEq α] (xs : List (α × β)) (k : α) : Option β := (xs.find? (·.1 == k)).map Prod.snd
 def blockWritten (fc : SpillFuncCert) (bid : BlockId) : List (Int × Int) :=
@@ -168,6 +171,17 @@ def sysvarPtrOk (allocLo : Option Int) (spLo spHi : Int) (ancSpills allSpills wr
   | .stackPtr .. => spillAccessOkFrameRel spLo spHi ancSpills allSpills written true p n
   | .regionPtr bl bh _ _ => allocLo.any (fun lo => decide (lo ≤ bl ∧ bh ≤ 0x3EFF8)) && spillWritable p n
   | _ => false
+/-- What a program with `alloc` may pass to another program: an instruction header in a buffer
+of `alloc`, where no register is saved, and account infos, if any, in such a buffer too. -/
+def invokeArgsOk (allocLo : Option Int) (env : SpillEnv) (args : Array VReg) : Bool :=
+  let header := (args[0]?.map env.get).getD .unknown
+  (match spillAddr header with
+    | .regionPtr bl bh _ _ => allocLo.any (fun lo => decide (lo ≤ bl ∧ bh ≤ 0x3EFF8)) && spillWritable header 40
+    | _ => false) &&
+    (((args[2]?.map env.get).getD .unknown) == .const 0 ||
+      match spillAddr ((args[1]?.map env.get).getD .unknown) with
+      | .regionPtr bl bh _ _ => allocLo.any (fun lo => decide (lo ≤ bl ∧ bh ≤ 0x3EFF8))
+      | _ => false)
 private def syscallPostEnv (useWalk : Bool) (env : SpillEnv) (dst? : Option VReg) : SpillEnv :=
   let base := match dst? with | some d => env.set d .unknown | none => env
   if useWalk then ⟨base.entries, base.affRels, [], []⟩ else base
@@ -212,8 +226,9 @@ private def stepSpillStmtWith (acc : SpillCheckOps) (cert : SpillProgCert) (u : 
   -- must not be overwritten, and only this analysis knows where a buffer is.
   | .syscall dst? sym args =>
       if cert.allocLo.isNone || (syscallKeepsCell spHi st.1 sym args &&
-          (sysvarSlotBytes? sym).all fun n =>
-            acc.host u spLo spHi st.2.1 ((args[0]?.map st.1.get).getD .unknown) n) then
+          (((sysvarSlotBytes? sym).all fun n =>
+              acc.host u spLo spHi st.2.1 ((args[0]?.map st.1.get).getD .unknown) n) &&
+            (sym != "sol_invoke_signed_c" || invokeArgsOk cert.allocLo st.1 args))) then
         some (syscallPostEnv cert.useAccWalk st.1 dst?,
           writtenAfterStmt spLo spHi cert.frameLo stackAllocBytes st.1 st.2.1 (.syscall dst? sym args),
           if cert.useAccWalk then spillStmtClean spLo spHi st.1 (.syscall dst? sym args) st.2.2 else st.2.2)
@@ -493,11 +508,11 @@ private def checkSpillProgWith (acc : SpillCheckOps) (maxDepth : Nat) (initStack
   let (eLo, eHi) := nodeSpBounds initStackSp (depthsOfNode p maxDepth 0)
   -- A program with `alloc` has a floor, and only such a program: it is the one with a stack cell (`cellOf`).
   (cert.allocLo.isSome == p.allocates) &&
-  -- The floor is the top of the deepest frame: the room `checkAllocBound` bounds the count by.
+  -- The floor is the top of the deepest frame: the room `verifyAllocCert` bounds the count by.
   -- The frames of the deepest call end below the floor, wherever the entry frame is.
   (cert.allocLo.all fun lo => decide (0x200001000 + lo = (AllocBound.frameTop maxDepth : Int) ∧
     cert.frameLo ≤ 0x200001000 + lo ∧ initStackSp + 4096 * maxDepth ≤ (AllocBound.frameTop maxDepth : Int)) &&
-    AllocBound.checkAllocBound p maxDepth) &&
+    AllocBound.verifyAllocCert p maxDepth cert.need) &&
   decide (cert.frameLo ≤ 0x300000000) &&
   cert.entry.summary.calleeInit.isEmpty &&
   cert.entry.summary.calleeEntry.entries.all (fun kv => !kv.2.isCallerBox) &&
@@ -583,15 +598,10 @@ def spillProgHeadBase (fcert : FrameLayoutCert) (initStackSp : Int) (cert : Spil
   cert.entry.summary.calleeEntry.stackSlots.all (fun sl => !sl.2.isCallerBox) &&
   cert.entry.summary.calleeEntry.boxSlots.all (fun bs => !bs.2.2.isCallerBox)
 
-/-- The program-wide conditions: the cheap ones, and the bound on the buffers, which a large program proves in
-steps (`AllocBound.checkAllocBound_of_fixpoint`). -/
+/-- The program-wide conditions: the cheap ones, and the bound on the buffers. -/
 def spillProgHead (fcert : FrameLayoutCert) (initStackSp : Int) (cert : SpillProgCert) (p : Program) : Bool :=
   spillProgHeadBase fcert initStackSp cert p &&
-  (cert.allocLo.isNone || AllocBound.checkAllocBound p fcert.maxDepth)
-
-theorem spillProgHead_of_bound {fcert initStackSp cert p} (h : spillProgHeadBase fcert initStackSp cert p = true)
-    (bound : AllocBound.checkAllocBound p fcert.maxDepth = true) : spillProgHead fcert initStackSp cert p = true := by
-  simp only [spillProgHead, h, bound, Bool.or_true, Bool.and_self]
+  (cert.allocLo.isNone || AllocBound.verifyAllocCert p fcert.maxDepth cert.need)
 
 theorem checkSpillProgFrame_of_nodes {fcert ec hs initStackSp cert p}
     (hHead : spillProgHead fcert initStackSp cert p = true)
@@ -603,7 +613,7 @@ theorem checkSpillProgFrame_of_nodes {fcert ec hs initStackSp cert p}
   have hAlloc : (cert.allocLo.all fun lo => decide (0x200001000 + lo = (AllocBound.frameTop fcert.maxDepth : Int) ∧
       cert.frameLo ≤ 0x200001000 + lo ∧
       initStackSp + 4096 * fcert.maxDepth ≤ (AllocBound.frameTop fcert.maxDepth : Int)) &&
-      AllocBound.checkAllocBound p fcert.maxDepth) = true := by
+      AllocBound.verifyAllocCert p fcert.maxDepth cert.need) = true := by
     simp only [spillProgHead, spillProgHeadBase, Bool.and_eq_true] at hHead
     obtain ⟨⟨⟨⟨⟨⟨⟨-, room⟩, -⟩, -⟩, -⟩, -⟩, -⟩, bound⟩ := hHead
     cases h : cert.allocLo with
@@ -875,7 +885,7 @@ private theorem checkCertFrames_parts {fcert ec hs} (h : checkCertFrames fcert e
     fcTotal ec ≤ fcert.maxFrameBytes ∧ ∀ hc ∈ hs, fcTotal hc ≤ fcert.maxFrameBytes := by
   simp only [checkCertFrames, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
   exact h
-private theorem checkFrameLayout_max {fcert p} (h : checkFrameLayout fcert p = true) :
+theorem checkFrameLayout_max {fcert p} (h : checkFrameLayout fcert p = true) :
     fcert.maxDepth < maxCallDepth ∧ fcert.maxFrameBytes ≤ 4096 := by
   simp only [checkFrameLayout, Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨Nat.lt_of_lt_of_le h.1.1.1 (Nat.sub_le _ _), h.1.1.2⟩
@@ -1124,7 +1134,7 @@ private theorem checkSpillProgWith_floor {acc maxDepth initStackSp cert p}
   exact h.1.1.1.1.1.1.1.1
 private theorem checkSpillProgWith_allocFacts {acc maxDepth initStackSp cert p}
     (h : checkSpillProgWith acc maxDepth initStackSp cert p = true) :
-    AllocFacts p maxDepth cert.frameLo cert.allocLo := by
+    AllocFacts p cert.need maxDepth cert.frameLo cert.allocLo := by
   intro l eq
   simp only [checkSpillProgWith, Bool.and_eq_true] at h
   have floor := h.1.1.1.1.1.1.1.2
@@ -1144,7 +1154,7 @@ private theorem checkSpillProgWith_floorAt {acc maxDepth initStackSp cert p lo}
     0 ≤ lo ∧ cert.frameLo ≤ 0x200001000 + lo ∧ 0x200001000 + lo ≤ 0x20003FFF8 ∧
       initStackSp + 4096 * maxDepth ≤ 0x200001000 + lo := by
   have facts := checkSpillProgWith_allocFacts h lo eq
-  have top := (AllocBound.verify_parts (allocCert_verified facts.1)).1
+  have top := (AllocBound.verify_parts (facts.1)).1
   have unfolded : AllocBound.frameTop maxDepth = 0x200000000 + 4096 * (maxDepth + 1) := rfl
   exact ⟨by omega, facts.2.2, by omega, checkSpillProgWith_frames h eq⟩
 private theorem checkSpillProgWith_floorRange {acc maxDepth initStackSp cert p}
@@ -1445,8 +1455,22 @@ private theorem stepSpillStmtWith_syscall_host {acc cert u spLo spHi stackAllocB
     · rw [Option.isNone_iff_eq_none] at no
       rw [no] at some
       cases some
-    · have := (Bool.and_eq_true _ _ |>.mp ok).2
+    · have := (Bool.and_eq_true _ _ |>.mp (Bool.and_eq_true _ _ |>.mp ok).2).1
       rwa [len] at this
+  · cases hStep
+private theorem stepSpillStmtWith_syscall_invoke {acc cert u spLo spHi stackAllocBytes st d a st'}
+    (hStep : stepSpillStmtWith acc cert u spLo spHi stackAllocBytes st (.syscall d "sol_invoke_signed_c" a) = some st')
+    (some : cert.allocLo.isSome = true) : invokeArgsOk cert.allocLo st.1 a = true := by
+  simp only [stepSpillStmtWith] at hStep
+  split at hStep
+  · rename_i ok
+    rw [Bool.or_eq_true] at ok
+    rcases ok with no | ok
+    · rw [Option.isNone_iff_eq_none] at no
+      rw [no] at some
+      cases some
+    · have := (Bool.and_eq_true _ _ |>.mp (Bool.and_eq_true _ _ |>.mp ok).2).2
+      simpa using this
   · cases hStep
 private theorem regs_of_env {sp frameLo : Int} {env : SpillEnv} {ir : IRState} {walk? : Option SpillWalkSpec}
     {clean : Bool} {k? : Option Nat} (hPre : SpillEnvModels sp frameLo env ir walk? clean k?) (r : VReg) :
@@ -2381,14 +2405,14 @@ private abbrev BlocksSoundWith {σ : Type} (acc : SpillCheckOps) (fcert : FrameL
         (nodeSpBounds x.initStackSp.toNat (depthsOfNode p fcert.maxDepth u)).2 hfc hf)
       (if cert.useAccWalk && hfc.summary.fixesWalkIdx then k? else none) →
     (cert.useAccWalk = true → hfc.summary.fixesWalkIdx = true → k?.isSome = true) →
-    Room fcert.maxDepth cert.allocLo ir.mem ((needOf p fcert.maxDepth u hf).getD bid 0) →
+    Room fcert.maxDepth cert.allocLo ir.mem ((needOf cert.need u hf).getD bid 0) →
     firstResult (evalIRProgBlocks p sys hf fuel bid ir env) = some (rv, mem', env') →
     RetModelsOpt walk? (ir.stackPtr.toNat : Int) cert.frameLo hfc.summary.calleeRetVal rv ir.mem mem'
       hfc.summary.entryClean hfc.summary.preservesAccClean k?
       hf.params hfc.nonDupParamsEq0 ir.vregs hfc.acc0NonDupEq0 ∧
     WordModels walk? (ir.stackPtr.toNat : Int) cert.frameLo hfc.summary rv
       (wordResult (evalIRProgBlocks p sys hf fuel bid ir env)) ∧
-    Grew cert.allocLo ir.mem mem' ((needOf p fcert.maxDepth u hf).getD bid 0)
+    Grew cert.allocLo ir.mem mem' ((needOf cert.need u hf).getD bid 0)
 private theorem call_condNonDup_of_ret {cert : SpillProgCert} {walk? : Option SpillWalkSpec}
     {sp frameLo : Int} {hf : Func} {hfc : SpillFuncCert} {dst? : Option VReg}
     {fnLabel : String} {args : Array VReg} {ir : IRState} {rv : UInt64} {mem' : Ptr → UInt8}
@@ -2484,7 +2508,7 @@ private theorem call_ret_env_sound {σ : Type} {acc fcert cert p} {x : Input}
     (hCall : firstResult (evalIRProgBlocks p sys hf fuel 0
       (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096) ir.rodataBase ir.rodataBytes)
       env) = some (rv, mem', env'))
-    (hRoom : Room fcert.maxDepth cert.allocLo ir.mem ((needOf p fcert.maxDepth 1 hf).getD 0 0)) :
+    (hRoom : Room fcert.maxDepth cert.allocLo ir.mem ((needOf cert.need 1 hf).getD 0 0)) :
     SpillEnvModels ((retState ir dst? rv mem').stackPtr.toNat : Int) cert.frameLo postSt.1
       (retState ir dst? rv mem') walk? postSt.2.2 k? ∧
     (retState ir dst? rv mem').stackPtr = ir.stackPtr ∧
@@ -2495,7 +2519,7 @@ private theorem call_ret_env_sound {σ : Type} {acc fcert cert p} {x : Input}
         (wordResult (evalIRProgBlocks p sys hf fuel 0
           (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096) ir.rodataBase ir.rodataBytes)
           env))) ∧
-    Grew cert.allocLo ir.mem mem' ((needOf p fcert.maxDepth 1 hf).getD 0 0) := by
+    Grew cert.allocLo ir.mem mem' ((needOf cert.need 1 hf).getD 0 0) := by
   obtain ⟨idx, hfc, e0, _, hGet, _, hRV, hd1, hLook, hBlk0,
       _, _, _, _, _, _, hCont, hSum, _, _, _, _, hParamsEq, hNodup, _, _, _⟩ :=
     stepSpillStmtWith_call_sound walk? hWalk hLay hProg hSpHi hu hFu hb hs hSpD hLo hHi hPre hStep hFind
@@ -2542,12 +2566,12 @@ private theorem evalIRProgStmts_spill_step_with {acc : SpillCheckOps} {fcert cer
     (hRun : runSpillStmtsWith acc cert u spLo spHi f.stackAllocBytes preSt ss = some postSt)
     (hPre : SpillEnvModels (ir.stackPtr.toNat : Int) cert.frameLo preSt.1 ir walk? preSt.2.2 k?)
     (hEval : evalIRProgBlocks.evalIRProgStmts p CompileProofs.solanaSyscallSem fuel ss ir env = some (ir', env'))
-    (hFits : Fits p fcert.maxDepth cert.allocLo ir.mem ss) :
+    (hFits : Fits p cert.need fcert.maxDepth cert.allocLo ir.mem ss) :
     SpillEnvModels (ir'.stackPtr.toNat : Int) cert.frameLo postSt.1 ir' walk? postSt.2.2 k? ∧
     ir'.stackPtr = ir.stackPtr ∧
     CondNonDupModels walk? ir' (lastCallCondNonDup cert ss) ∧
     CondWordModels walk? (ir'.stackPtr.toNat : Int) cert.frameLo ir' (lastCallCondWord cert ss) ∧
-    Grew cert.allocLo ir.mem ir'.mem (bytesOf p fcert.maxDepth ss) := by
+    Grew cert.allocLo ir.mem ir'.mem (bytesOf cert.need ss) := by
   have facts := checkSpillProgWith_allocFacts hProg
   induction ss generalizing preSt ir env with
   | nil => rw [evalIRProgStmts_nil] at hEval
@@ -2626,7 +2650,7 @@ private theorem evalIRProgStmts_spill_step_with {acc : SpillCheckOps} {fcert cer
       obtain ⟨hAfter, hCW⟩ := tagWord_after (args := args) (t := t) (w := w) hWalk hLook hMid hWM
       have hSpW : (((ir.setMem mem').setVReg t a1).setVReg w b1).stackPtr = ir.stackPtr := hSpRet
       have hIH := ih hTail (hSpW ▸ hLo) (hSpW ▸ hHi) (hSpW.trans hSpD) hRest (hSpW ▸ hAfter) hEval hFits'
-      have hGrew := Grew.after hLe (show Grew cert.allocLo mem' ir'.mem (bytesOf p fcert.maxDepth rest) from
+      have hGrew := Grew.after hLe (show Grew cert.allocLo mem' ir'.mem (bytesOf cert.need rest) from
         hIH.2.2.2.2)
       refine ⟨hIH.1, hIH.2.1.trans hSpW, ?_⟩
       cases rest with
@@ -2722,7 +2746,7 @@ private theorem evalIRProgStmts_preserve_accMem {acc : SpillCheckOps} {fcert cer
     (hPre : SpillEnvModels (ir.stackPtr.toNat : Int) cert.frameLo preSt.1 ir (some ws) false)
     (hInMem : ∀ a : UInt64, IsWalkHeaderByte ws a → ir.mem a = ws.initMem a)
     (hEval : evalIRProgBlocks.evalIRProgStmts p CompileProofs.solanaSyscallSem fuel ss ir env = some (ir', env'))
-    (hFits : Fits p fcert.maxDepth cert.allocLo ir.mem ss) :
+    (hFits : Fits p cert.need fcert.maxDepth cert.allocLo ir.mem ss) :
     ∀ a : UInt64, IsWalkHeaderByte ws a → ir'.mem a = ws.initMem a := by
   have facts := checkSpillProgWith_allocFacts hProg
   induction ss generalizing preSt ir env with
@@ -2942,7 +2966,7 @@ private theorem evalIRProgBlocks_spill_sound_with {acc fcert cert p} {x : Input}
     have ⟨hExitMod, hSp1, hExitCND, hExitCW, hBody⟩ := evalIRProgStmts_spill_step_with hWalk hLay hSpHi hProg ih hu hFu
       (List.mem_of_find?_eq_some hFind) (fun _ h => h) (hSpNat ▸ hBd.1) (hSpNat ▸ hBd.2) hSpD
       hRun hMod hStmts hFits
-    have hOut : Grew cert.allocLo ir.mem ir1.mem ((needOf p fcert.maxDepth u hf).getD bid 0) := fun some => by
+    have hOut : Grew cert.allocLo ir.mem ir1.mem ((needOf cert.need u hf).getD bid 0) := fun some => by
       have := hBody some
       have := hNeed some
       omega
@@ -3107,10 +3131,10 @@ private theorem evalIRProgBlocks_spill_sound_with {acc fcert cert p} {x : Input}
         simp [LowerProofs.bindBlockParams, bindParallelVals_mem]
       obtain ⟨hRoom1, le⟩ := hRoom.jump hBody hNeed (AllocBound.jump_target hTerm)
       have hRoomT : Room fcert.maxDepth cert.allocLo (LowerProofs.bindBlockParams tb.params args ir1).mem
-          ((needOf p fcert.maxDepth u hf).getD tgt 0) := hBind.symm ▸ hRoom1
+          ((needOf cert.need u hf).getD tgt 0) := hBind.symm ▸ hRoom1
       have hRec := hSpB ▸ ih u d hf hfc tgt tgtEnv (LowerProofs.bindBlockParams tb.params args ir1) env1 rv mem' env' k?
         hd hu hFu hHas (hSpB.trans hSpD) hTgtEnv hTgtMod' hKSome hRoomT hEval
-      have hGrew : Grew cert.allocLo ir.mem mem' ((needOf p fcert.maxDepth u hf).getD bid 0) :=
+      have hGrew : Grew cert.allocLo ir.mem mem' ((needOf cert.need u hf).getD bid 0) :=
         Grew.after le (hBind ▸ hRec.2.2)
       refine ⟨?_, hRec.2.1, hGrew⟩
       replace hRec := hRec.1
@@ -3506,7 +3530,7 @@ private abbrev BlocksWrittenWith (acc : SpillCheckOps) (fcert : FrameLayoutCert)
     (∀ r cl n ba, funcPreservesVReg hf r = true →
       hfc.summary.calleeEntry.get r = .callerBox cl n ba →
       (SpillVal.callerBox cl n ba).Models (ir.stackPtr.toNat : Int) cert.frameLo (ir.vregs r)) →
-    Room fcert.maxDepth cert.allocLo ir.mem ((needOf p fcert.maxDepth u hf).getD bid 0) →
+    Room fcert.maxDepth cert.allocLo ir.mem ((needOf cert.need u hf).getD bid 0) →
     firstResult (evalIRProgBlocks p CompileProofs.solanaSyscallSem hf fuel bid ir env) = some (rv, mem', env') →
     SpillWrittenModels (evalIRBlocksDirty p hs x hf fuel d bid ir env D) ir.stackPtr hfc.summary.calleeWrites ∧
     (rv = 0 →
@@ -3572,7 +3596,7 @@ private theorem call_written_step {acc fcert cert p ec hs} {x : Input}
     (hCall : firstResult (evalIRProgBlocks p CompileProofs.solanaSyscallSem hf fuel 0
       (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096) ir.rodataBase ir.rodataBytes)
       env) = some (rv, mem', env'))
-    (hRoom : Room fcert.maxDepth cert.allocLo ir.mem ((needOf p fcert.maxDepth 1 hf).getD 0 0))
+    (hRoom : Room fcert.maxDepth cert.allocLo ir.mem ((needOf cert.need 1 hf).getD 0 0))
     (hPSub : ∀ a, P a → D a)
     (hPAnc : ∀ (hfc : SpillFuncCert), acc.acc u spLo spHi sa preSt.1
         (callCallerWrites spLo spHi preSt.1 args dst?
@@ -3740,7 +3764,7 @@ private theorem evalIRProgStmts_written_step {acc : SpillCheckOps} {fcert ec hs 
     (hW : SpillWrittenModels D ir.stackPtr preSt.2.1)
     (hEvD : evalIRStmtsDirtyWith (fun p hs x hf d' => evalIRBlocksDirty p hs x hf fuel d')
       p hs x fuel d ss ir env D = some (D', ir', env'))
-    (hFits : Fits p fcert.maxDepth cert.allocLo ir.mem ss) :
+    (hFits : Fits p cert.need fcert.maxDepth cert.allocLo ir.mem ss) :
     SpillWrittenModels D' ir'.stackPtr postSt.2.1 ∧
     CondWrittenModels D' ir' postSt.2.1 (lastCallCondWrites cert spLo spHi postSt.1 ss) := by
   have facts := checkSpillProgWith_allocFacts hProg
@@ -4354,7 +4378,7 @@ private theorem call_resume_spill_sound {acc fcert cert p ec hs} {x : Input}
     (hCall : firstResult (evalIRProgBlocks p CompileProofs.solanaSyscallSem hf fuel 0
       (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096) ir.rodataBase ir.rodataBytes)
       env) = some (rv, mem', env'))
-    (hRoom : Room fcert.maxDepth cert.allocLo ir.mem ((needOf p fcert.maxDepth 1 hf).getD 0 0)) :
+    (hRoom : Room fcert.maxDepth cert.allocLo ir.mem ((needOf cert.need 1 hf).getD 0 0)) :
     SpillEnvModels ((retState ir dst? rv mem').stackPtr.toNat : Int) cert.frameLo postSt.1
       (retState ir dst? rv mem') walk? postSt.2.2 k? ∧
     (retState ir dst? rv mem').stackPtr = ir.stackPtr ∧
@@ -5995,7 +6019,7 @@ private theorem stmtStepsD_spill_step_with {acc fcert cert p ec hs x}
     (hW : SpillWrittenModels D ir.stackPtr preSt.2.1)
     (hSafe : EnvCallerBoxSafe saved D preSt.1 ir)
     (hSteps : StmtStepsD p hs x fc d saved D ss ir env D' ir' env')
-    (hFits : Fits p fcert.maxDepth cert.allocLo ir.mem ss) :
+    (hFits : Fits p cert.need fcert.maxDepth cert.allocLo ir.mem ss) :
     SpillEnvModels (ir'.stackPtr.toNat : Int) cert.frameLo postSt.1 ir' walk? postSt.2.2 ∧
       SpillWrittenModels D' ir'.stackPtr postSt.2.1 ∧
       CondWrittenModels D' ir' postSt.2.1 (lastCallCondWrites cert spLo spHi postSt.1 ss) ∧
@@ -6067,7 +6091,7 @@ private theorem stmtStepsD_spill_step_with {acc fcert cert p ec hs x}
       (callsIn_call (hSub _ (List.mem_cons_self ..))) hSp0 hLo hHi hPre
       (by simpa only [stepSpillStmtWith] using hStep) hFind (by rw [hCall]; rfl)
       (hFits.enter (i := 0) rfl hFind)
-    have hFits' : Fits p fcert.maxDepth cert.allocLo (retState ir dst rv mem').mem rest :=
+    have hFits' : Fits p cert.need fcert.maxDepth cert.allocLo (retState ir dst rv mem').mem rest :=
       ((retState_fields ir dst rv mem').2.2.2).symm ▸ (hFits.back (i := 0) rfl hFind hCalG).1
     have hS1 : EnvCallerBoxSafe saved
         (CertifiedAdmissibility.callNextDirty p hs x fc d saved D ir env hf args fuel)
@@ -6132,10 +6156,10 @@ private theorem stmtStepsD_spill_step_with {acc fcert cert p ec hs x}
           cert.useAccWalk hfcW.summary.calleeRetWord 4096),
         mid0.2.1, mid0.2.2)) (hSpRet.trans hSp0) hRest hAfter hW1 hS1 hFits'
 /-- What the count must leave room for at a location of a run. -/
-private def LocFits (p : Program) (maxDepth : Nat) (lo : Option Int) (u : Nat) (f : Func)
+private def LocFits (p : Program) (c : AllocBound.AllocCert) (maxDepth : Nat) (lo : Option Int) (u : Nat) (f : Func)
     (mem : UInt64 → UInt8) : Location → Prop
-  | .block bid => Room maxDepth lo mem ((needOf p maxDepth u f).getD bid 0)
-  | .stmts ss => Fits p maxDepth lo mem ss
+  | .block bid => Room maxDepth lo mem ((needOf c u f).getD bid 0)
+  | .stmts ss => Fits p c maxDepth lo mem ss
 private theorem reach_spill_models_with {acc fcert cert p ec hs x f fc d saved D loc ir env}
     (walk? : Option SpillWalkSpec := none) (hWalk : walk?.isSome = cert.useAccWalk)
     (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
@@ -6148,7 +6172,7 @@ private theorem reach_spill_models_with {acc fcert cert p ec hs x f fc d saved D
       (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
     (hZero : cert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
     (hr : ReachD p ec hs x f fc d saved D loc ir env) :
-    ∃ u fcert', LocFits p fcert.maxDepth cert.allocLo u f ir.mem loc ∧ d ≤ fcert.maxDepth ∧ u ∈ reachNodesAtDepth p d ∧ funcOfNode p u = some f ∧
+    ∃ u fcert', LocFits p cert.need fcert.maxDepth cert.allocLo u f ir.mem loc ∧ d ≤ fcert.maxDepth ∧ u ∈ reachNodesAtDepth p d ∧ funcOfNode p u = some f ∧
       fc ∈ nodeCerts ec hs p u ∧ SavedAncestors p ec hs x d u saved ∧
       (u = 0 ∧ fcert' = cert.entry ∨ ∃ i, u = i + 1 ∧ p.helpers[i]? = some f ∧
         lookupKey cert.helpers f.labelPrefix = some fcert') ∧
@@ -6219,13 +6243,13 @@ private theorem reach_spill_models_with {acc fcert cert p ec hs x f fc d saved D
       · cases hNil
     have hS0 : EnvCallerBoxSafe [] (ActiveAndSaved ec x.initStackSp []) e0 st0 :=
       envCallerBoxSafe_le (fun _ h => nomatch h) hD0BP hInit hInitSafe hLe0
-    have hRoom0 : Room fcert.maxDepth cert.allocLo st0.mem ((needOf p fcert.maxDepth 0 p.entry).getD 0 0) := by
+    have hRoom0 : Room fcert.maxDepth cert.allocLo st0.mem ((needOf cert.need 0 p.entry).getD 0 0) := by
       intro some
       obtain ⟨l, eq⟩ := Option.isSome_iff_exists.mp some
       have taken0 : AllocBound.taken st0.mem = 0 := by
         rw [show st0.mem = x.initMem from bindParallelVals_mem _ _, AllocBound.taken, hZero some]
         rfl
-      have := (AllocBound.verify_parts (allocCert_verified (facts l eq).1)).2.2.1
+      have := (AllocBound.verify_parts (facts l eq).1).2.2.1
       rw [taken0, Nat.zero_add]
       exact this
     exact ⟨0, cert.entry, hRoom0, Nat.zero_le _, List.mem_cons_self .., rfl, List.mem_cons_self ..,
@@ -6793,7 +6817,7 @@ theorem frameSpillPrivate_subset_backendPrivate {p fcert ec hs initStackSp a}
   have hSpNat := sp_4096_toNat (sp := initStackSp) (d := d) (by omega)
   exact inFrameSpill_subset_backendPrivate (by omega) (by omega) (by omega) hSpill
 /-- The frame spills are below the stack pointer of the deepest frame. -/
-private theorem frameSpillPrivate_bounds {p fcert ec hs initStackSp a}
+theorem frameSpillPrivate_bounds {p fcert ec hs initStackSp a}
     (hMaxF : fcert.maxFrameBytes ≤ 4096) (hCert : checkCertFrames fcert ec hs = true)
     (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ initStackSp.toNat)
     (hSpHi : initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
@@ -7217,7 +7241,7 @@ private abbrev BlocksRodataSound (fcert : FrameLayoutCert) (ec : FuncCert) (hs :
         (nodeSpBounds x.initStackSp.toNat (depthsOfNode p fcert.maxDepth u)).2 hfc hf) →
     IRReach p x hf (.block bid) ir env →
     ir.rodataBase = x.rodataBase → ir.rodataBytes = p.rodata → RodataMirror ir.mem x.rodataBase p.rodata →
-    Room fcert.maxDepth scert.allocLo ir.mem ((needOf p fcert.maxDepth u hf).getD bid 0) →
+    Room fcert.maxDepth scert.allocLo ir.mem ((needOf scert.need u hf).getD bid 0) →
     firstResult (evalIRProgBlocks p CompileProofs.solanaSyscallSem hf fuel bid ir env) = some (rv, mem', env') →
     RodataMirror mem' x.rodataBase p.rodata
 private theorem bindParallelVals_rodata (st : IRState) (ps : List (VReg × UInt64)) :
@@ -7260,14 +7284,14 @@ private theorem call_resume_rodata_sound {fcert ec hs scert p} {x : Input} {fuel
     (hCall : firstResult (evalIRProgBlocks p CompileProofs.solanaSyscallSem hf fuel 0
       (initFuncIRState hf (args.toList.map ir.vregs) ir.mem (ir.stackPtr + 4096) ir.rodataBase ir.rodataBytes)
       env) = some (rv, mem1, env1))
-    (hRoom : Room fcert.maxDepth scert.allocLo ir.mem ((needOf p fcert.maxDepth 1 hf).getD 0 0)) :
+    (hRoom : Room fcert.maxDepth scert.allocLo ir.mem ((needOf scert.need 1 hf).getD 0 0)) :
     SpillEnvModels ((retState ir dst? rv mem1).stackPtr.toNat : Int) scert.frameLo postSt.1
       (retState ir dst? rv mem1) walk? postSt.2.2 k? ∧
     (retState ir dst? rv mem1).stackPtr = ir.stackPtr ∧
     (retState ir dst? rv mem1).rodataBase = x.rodataBase ∧
     (retState ir dst? rv mem1).rodataBytes = p.rodata ∧
     RodataMirror (retState ir dst? rv mem1).mem x.rodataBase p.rodata ∧
-    Grew scert.allocLo ir.mem mem1 ((needOf p fcert.maxDepth 1 hf).getD 0 0) := by
+    Grew scert.allocLo ir.mem mem1 ((needOf scert.need 1 hf).getD 0 0) := by
   obtain ⟨idx, hfc, e0, _, hGet, _, hRV, hd1, hLook, hBlk0, _, _, _, _, _, _, hCont, _, _, _, _, _, _, _, _, _, _⟩ :=
     stepSpillStmtWith_call_sound walk? hWalk hLay hProg hSpHi hu hFu hb hStmt hSpD hLo hHi hPre
       (by simpa only [stepSpillStmtWith] using hStep) hFind
@@ -7322,14 +7346,15 @@ private theorem plain_of_cellSpan {walk? : Option SpillWalkSpec} {k n : Nat} {sp
   | some ws =>
     exact (walk_models_or_opaque (show v.ModelsWalk ws k _ _ _ from h)).resolve_right
       fun op => Nat.ne_of_gt pos (op.1 _ _ span)
-/-- What the rodata argument needs of the host calls: that they keep the mirror, or, in a program with `alloc`, that
-they are the logs, the clock and the rent, whose pointers the spill check has seen. -/
+/-- What the rodata argument needs of the host calls: that they keep the mirror, or that there is nothing to keep, or,
+in a program with `alloc` that calls no other program, that they are calls whose pointers the spill check has seen. -/
 def SyscallRodataOk (scert : SpillProgCert) (p : Program) (x : Input) : Prop :=
-  SyscallPreservesRodata p x ∨
+  SyscallPreservesRodata p x ∨ p.rodata.size = 0 ∨
   (scert.allocLo.isSome = true ∧ ∀ f dst sym args ss ir env,
     IRReach p x f (.stmts (.syscall dst sym args :: ss)) ir env →
     sym ∈ ["sol_log_64_", "sol_log_compute_units_", "sol_get_clock_sysvar", "sol_get_rent_sysvar",
       "sol_create_program_address", "sol_try_find_program_address", "sol_set_return_data"])
+
 /-- A clock or rent pointer the spill check passed lies in the stack region or above it. -/
 private theorem sysvarPtr_lo {allocLo : Option Int} {sp spLo spHi frameLo : Int}
     {anc all written : List (Int × Int)} {v : SpillVal} {w : UInt64} {n : Nat}
@@ -7378,8 +7403,10 @@ private theorem syscall_mirror {fcert ec hs scert p} {x : Input} {walk? : Option
     (hr : IRReach p x f (.stmts (.syscall dst sym args :: ss)) ir env)
     (hSys : CompileProofs.solanaSyscallSem.call sym (evalCallArgs ir args) ir.mem env = some (rv, mem', env'))
     (hMir : RodataMirror ir.mem x.rodataBase p.rodata) : RodataMirror mem' x.rodataBase p.rodata := by
-  rcases hSysRo with keeps | ⟨alloc, static⟩
+  rcases hSysRo with keeps | empty | ⟨alloc, static⟩
   · exact keeps _ _ _ _ _ _ _ _ _ _ hr hSys hMir
+  · intro i hi
+    exact absurd hi (by omega)
   have allowed := static _ _ _ _ _ _ _ hr
   have ptr : ∀ n, sysvarSlotBytes? sym = some n → 0 < n →
       (∀ e, syscallKeepsCell spHi e sym args = true →
@@ -7448,7 +7475,7 @@ private theorem evalIRProgStmts_rodata_step {fcert ec hs scert p} {x : Input} {f
     (hBase : ir.rodataBase = x.rodataBase) (hBytes : ir.rodataBytes = p.rodata)
     (hMir : RodataMirror ir.mem x.rodataBase p.rodata)
     (hEval : evalIRProgBlocks.evalIRProgStmts p CompileProofs.solanaSyscallSem fuel ss ir env = some (ir', env'))
-    (hFits : Fits p fcert.maxDepth scert.allocLo ir.mem ss) :
+    (hFits : Fits p scert.need fcert.maxDepth scert.allocLo ir.mem ss) :
     ir'.rodataBase = x.rodataBase ∧ ir'.rodataBytes = p.rodata ∧ RodataMirror ir'.mem x.rodataBase p.rodata := by
   have facts := checkSpillProgWith_allocFacts hProg
   induction ss generalizing preSt ir env with
@@ -7924,6 +7951,215 @@ theorem reach_access_disjoint_frameSpills_walk {fcert scert p ec hs} {x : Input}
     | neg64 _ _ | cmp _ _ _ _ | stackAddr _ _ | syscall _ _ _ | call _ _ _
   | callTagWord _ _ _ _ => trivial
   · exact frameSafe_of_frameSpill hLay hCert hSpLo hSpHi hPrivEq
+/-- In an accepted program the header and the info array of a call to another program miss
+both the stack cell and the private region; the array has at most 255 entries, is not at null and ends below the input. From the spill check alone: nothing is asked
+about what the call reads. -/
+theorem reach_invoke_header {fcert scert p ec hs} {x : Input}
+    (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hProg : checkSpillProgFrame fcert ec hs x.initStackSp.toNat scert p = true)
+    (hPrivEq : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hInit : SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
+    (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
+    {f fc d saved D dst args ss ir env}
+    (hr : ReachD p ec hs x f fc d saved D (.stmts (.syscall dst "sol_invoke_signed_c" args :: ss)) ir env)
+    (alloc : p.allocates = true) :
+    (∀ i < 56 * (evalCallArgs ir args).2.2.1.toNat, ∀ a, cellOf p a →
+        a ≠ (evalCallArgs ir args).2.1 + UInt64.ofNat i) ∧
+      (∀ i < 40, ∀ a, cellOf p a → a ≠ (evalCallArgs ir args).1 + UInt64.ofNat i) ∧
+      (∀ i < 40, ¬ x.privateRegion ((evalCallArgs ir args).1 + UInt64.ofNat i)) ∧
+      (∀ i < 56 * (evalCallArgs ir args).2.2.1.toNat,
+        ¬ x.privateRegion ((evalCallArgs ir args).2.1 + UInt64.ofNat i)) ∧
+      ((evalCallArgs ir args).2.2.1.toNat = 0 ∨ (evalCallArgs ir args).2.2.1.toNat ≤ 255 ∧
+        0 < (evalCallArgs ir args).2.1.toNat ∧
+        (evalCallArgs ir args).2.1.toNat + 56 * (evalCallArgs ir args).2.2.1.toNat ≤ ACC_MEM_LO.toNat) := by
+  have hMaxF := (checkFrameLayout_max hLay).2
+  obtain ⟨u, _, _, _, _, _, _, _, _, _, hHi, preEnv, _, _, _, hMod, _, _, hRun, _⟩ :=
+    reach_spill_models_with walk? hWalk hLay hCert hSpLo hSpHi hProg
+      (calAncDisjoint_frame scert hLay hCert hSpLo hSpHi)
+      (boxOpsValid_frame scert hLay hCert hSpLo hSpHi hPrivEq) hInit hZero hr
+  obtain ⟨_, hStep, _⟩ := Option.bind_eq_some_iff.mp hRun
+  have some : scert.allocLo.isSome = true := (checkSpillProgWith_floor hProg).trans alloc
+  obtain ⟨infos, header, buffered⟩ := invoke_header_of_keeps (ir := ir) (frameLo := scert.frameLo) hHi (regs_of_env hMod)
+    (stepSpillStmtWith_syscall_keeps hStep some)
+  have ok := stepSpillStmtWith_syscall_invoke hStep some
+  simp only [invokeArgsOk, Bool.and_eq_true] at ok
+  obtain ⟨buffer, region⟩ := ok
+  have array : (∀ i < 56 * (evalCallArgs ir args).2.2.1.toNat,
+        ¬ x.privateRegion ((evalCallArgs ir args).2.1 + UInt64.ofNat i)) ∧
+      ((evalCallArgs ir args).2.2.1.toNat = 0 ∨ (evalCallArgs ir args).2.2.1.toNat ≤ 255 ∧
+        0 < (evalCallArgs ir args).2.1.toNat ∧
+        (evalCallArgs ir args).2.1.toNat + 56 * (evalCallArgs ir args).2.2.1.toNat ≤ ACC_MEM_LO.toNat) := by
+    by_cases empty : (evalCallArgs ir args).2.2.1.toNat = 0
+    · exact ⟨fun i hi => by omega, .inl empty⟩
+    obtain ⟨n, le, few, span, plain⟩ := buffered.resolve_left empty
+    rw [Bool.or_eq_true] at region
+    rcases region with none_ | region
+    · have eq := beq_iff_eq.mp none_
+      cases ha : args[2]? with
+      | none =>
+        have : ¬ 2 < args.size := fun lt => by rw [Array.getElem?_eq_getElem lt] at ha; cases ha
+        refine absurd ?_ empty
+        show (if h : 2 < args.size then ir.vregs args[2] else 0).toNat = 0
+        rw [dite_eq_right this]
+        rfl
+      | some r =>
+        have lt : 2 < args.size := (Array.getElem?_eq_some_iff.mp ha).1
+        have at_ : args[2] = r := (Array.getElem?_eq_some_iff.mp ha).2
+        rw [ha] at eq
+        simp only [Option.map_some, Option.getD_some] at eq
+        have model : (preEnv.get r).Models (ir.stackPtr.toNat : Int) scert.frameLo (ir.vregs r) :=
+          (regs_of_env hMod r).resolve_right fun op => op.2.1 _ eq
+        rw [eq] at model
+        refine absurd ?_ empty
+        show (if h : 2 < args.size then ir.vregs args[2] else 0).toNat = 0
+        rw [dite_eq_left lt, at_, show ir.vregs r = 0 from model]
+        rfl
+    cases ha : args[1]? with
+    | none =>
+      rw [ha] at region
+      simp [spillAddr] at region
+    | some r =>
+      rw [ha] at region span plain
+      simp only [Option.map_some, Option.getD_some] at region span plain
+      have at_ : (evalCallArgs ir args).2.1 = ir.vregs r := by
+        have lt : 1 < args.size := (Array.getElem?_eq_some_iff.mp ha).1
+        have eq : args[1] = r := (Array.getElem?_eq_some_iff.mp ha).2
+        show (if h : 1 < args.size then ir.vregs args[1] else 0) = ir.vregs r
+        rw [dite_eq_left lt, eq]
+      rw [at_] at plain ⊢
+      cases hv : spillAddr (preEnv.get r)
+      all_goals rw [hv] at region
+      all_goals try exact Bool.noConfusion region
+      rename_i bl bh l h
+      dsimp only at region
+      unfold cellSpan at span
+      rw [Bool.and_eq_true] at span
+      have writable := span.1
+      unfold spillAccessOk at writable
+      rw [Bool.and_eq_true] at writable
+      have writable := writable.1
+      have hM := plain
+      unfold SpillVal.Models at hM
+      rw [hv] at hM
+      dsimp only at hM
+      cases eq : scert.allocLo with
+      | none => rw [eq] at region; cases region
+      | some lo =>
+        rw [eq] at region
+        simp only [Option.any_some, decide_eq_true_eq] at region
+        simp only [spillWritable, hv, Bool.and_eq_true, decide_eq_true_eq] at writable
+        have low := (checkSpillProgWith_floorRange hProg lo eq).1
+        have frames := (checkSpillProgWith_floorAt hProg eq).2.2.2
+        have accLo : ACC_MEM_LO.toNat = 17179869184 := by decide
+        have fits : (ir.vregs r).toNat + 56 * n ≤ 17179869184 := by omega
+        refine ⟨fun i hi inside => ?_, .inr ⟨by omega, by omega, by omega⟩⟩
+        have small : i < 56 * n := by omega
+        have below := frameSpillPrivate_bounds hMaxF hCert hSpLo hSpHi (hPrivEq ▸ inside)
+        have hAdd : (ir.vregs r + UInt64.ofNat i).toNat = (ir.vregs r).toNat + i := by
+          rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show i < 2 ^ 64 by omega)]
+          exact Nat.mod_eq_of_lt (by have := (ir.vregs r).toNat_lt; omega)
+        omega
+  refine ⟨fun i hi a ha => infos i hi a ha.2.1 ha.2.2, fun i hi a ha => header i hi a ha.2.1 ha.2.2,
+    fun i hi inside => ?_, array.1, array.2⟩
+  · cases ha : args[0]? with
+    | none =>
+      rw [ha] at buffer
+      simp [spillAddr] at buffer
+    | some r =>
+      rw [ha] at buffer
+      simp only [Option.map_some, Option.getD_some] at buffer
+      rw [evalCallArgs_fst ir ha] at inside
+      have span := (Bool.and_eq_true _ _ |>.mp (stepSpillStmtWith_syscall_keeps hStep some)).1
+      simp only [ha, Option.map_some, Option.getD_some] at span
+      refine with_envModels_reg_val hMod r (P := False) fun k' hReg => ?_
+      cases hv : spillAddr (preEnv.get r)
+      all_goals rw [hv] at buffer
+      all_goals try exact Bool.noConfusion buffer
+      rename_i bl bh l h
+      dsimp only at buffer
+      rw [Bool.and_eq_true] at buffer
+      obtain ⟨floor, writable⟩ := buffer
+      have plain := plain_of_cellSpan hReg (by decide : 0 < 40) span
+      have hM := plain
+      unfold SpillVal.Models at hM
+      rw [hv] at hM
+      dsimp only at hM
+      cases eq : scert.allocLo with
+      | none => rw [eq] at floor; cases floor
+      | some lo =>
+        rw [eq] at floor
+        simp only [Option.any_some, decide_eq_true_eq] at floor
+        simp only [spillWritable, hv, Bool.and_eq_true, decide_eq_true_eq] at writable
+        have low := (checkSpillProgWith_floorRange hProg lo eq).1
+        have frames := (checkSpillProgWith_floorAt hProg eq).2.2.2
+        have below := frameSpillPrivate_bounds hMaxF hCert hSpLo hSpHi (hPrivEq ▸ inside)
+        have hAdd : (ir.vregs r + UInt64.ofNat i).toNat = (ir.vregs r).toNat + i := by
+          rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show i < 2 ^ 64 by omega)]
+          exact Nat.mod_eq_of_lt (by have := (ir.vregs r).toNat_lt; omega)
+        omega
+
+/-- The header of a call is in a buffer of `alloc`, so its address is not null, which the runtime would refuse. -/
+theorem reach_invoke_header_ne_zero {fcert scert p ec hs} {x : Input}
+    (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
+    (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
+    (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
+    (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
+    (hProg : checkSpillProgFrame fcert ec hs x.initStackSp.toNat scert p = true)
+    (hPrivEq : x.privateRegion = frameSpillPrivate p fcert ec hs x.initStackSp)
+    (hInit : SpillEnvModels (x.initStackSp.toNat : Int) scert.frameLo scert.entry.summary.calleeEntry
+      (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
+    (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
+    {f fc d saved D dst args ss ir env}
+    (hr : ReachD p ec hs x f fc d saved D (.stmts (.syscall dst "sol_invoke_signed_c" args :: ss)) ir env)
+    (alloc : p.allocates = true) :
+    (evalCallArgs ir args).1 ≠ 0 := by
+  have hMaxF := (checkFrameLayout_max hLay).2
+  obtain ⟨u, _, _, _, _, _, _, _, _, _, hHi, preEnv, _, _, _, hMod, _, _, hRun, _⟩ :=
+    reach_spill_models_with walk? hWalk hLay hCert hSpLo hSpHi hProg
+      (calAncDisjoint_frame scert hLay hCert hSpLo hSpHi)
+      (boxOpsValid_frame scert hLay hCert hSpLo hSpHi hPrivEq) hInit hZero hr
+  obtain ⟨_, hStep, _⟩ := Option.bind_eq_some_iff.mp hRun
+  have some : scert.allocLo.isSome = true := (checkSpillProgWith_floor hProg).trans alloc
+  have ok := stepSpillStmtWith_syscall_invoke hStep some
+  simp only [invokeArgsOk, Bool.and_eq_true] at ok
+  obtain ⟨buffer, _⟩ := ok
+  intro zero
+  cases ha : args[0]? with
+  | none =>
+    rw [ha] at buffer
+    simp [spillAddr] at buffer
+  | some r =>
+    rw [ha] at buffer
+    simp only [Option.map_some, Option.getD_some] at buffer
+    have span := (Bool.and_eq_true _ _ |>.mp (stepSpillStmtWith_syscall_keeps hStep some)).1
+    simp only [ha, Option.map_some, Option.getD_some] at span
+    refine with_envModels_reg_val hMod r (P := False) fun k' hReg => ?_
+    have null : ir.vregs r = 0 := (evalCallArgs_fst ir ha).symm.trans zero
+    cases hv : spillAddr (preEnv.get r)
+    all_goals rw [hv] at buffer
+    all_goals try exact Bool.noConfusion buffer
+    rename_i bl bh l h
+    dsimp only at buffer
+    rw [Bool.and_eq_true] at buffer
+    obtain ⟨floor, _⟩ := buffer
+    have hM := plain_of_cellSpan hReg (by decide : 0 < 40) span
+    unfold SpillVal.Models at hM
+    rw [hv] at hM
+    dsimp only at hM
+    cases eq : scert.allocLo with
+    | none => rw [eq] at floor; cases floor
+    | some lo =>
+      rw [eq] at floor
+      simp only [Option.any_some, decide_eq_true_eq] at floor
+      have low := (checkSpillProgWith_floorRange hProg lo eq).1
+      rw [null] at hM
+      have : ((0 : UInt64).toNat : Int) = 0 := rfl
+      omega
+
 /-- A host call of an accepted program leaves the stack cell alone, on any memory the machine may have. -/
 theorem reach_syscall_keeps_cell {fcert scert p ec hs} {x : Input}
     (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
@@ -8310,7 +8546,7 @@ theorem reach_alloc_inside {fcert scert p ec hs} {x : Input}
   obtain ⟨lo, eq⟩ := Option.isSome_iff_exists.mp hAlloc
   have at_ := checkSpillProgWith_floorAt hProg eq
   have facts := checkSpillProgWith_allocFacts hProg lo eq
-  have top := (AllocBound.verify_parts (allocCert_verified facts.1)).1
+  have top := (AllocBound.verify_parts (facts.1)).1
   have cell : stackCell.toNat = 8590196728 := by decide
   have floor : (AllocBound.frameTop fcert.maxDepth : Int) = 0x200001000 + lo := by
     have unfolded : AllocBound.frameTop fcert.maxDepth = 0x200000000 + 4096 * (fcert.maxDepth + 1) := rfl
@@ -8535,7 +8771,7 @@ def spillWitnessCert : SpillProgCert :=
    [("helper", ⟨[(0, ⟨[(10, .inputPtr 0 16)], [], [], []⟩), (1, ⟨[(12, .inputPtr 0 16)], [], [], []⟩),
       (2, ⟨[(14, .inputPtr 0 16)], [], [], []⟩)],
       ⟨#[10], ⟨[(10, .inputPtr 0 16)], [], [], []⟩, .range 0 1, [], [], false, false, .unknown, .unknown⟩,
-      [], [], [], [], false, [], [], [], []⟩)], false, none⟩
+      [], [], [], [], false, [], [], [], []⟩)], false, none, ⟨#[], []⟩⟩
 /-- 1-line static discharge of `RuntimeAdmissibility.access` for `spillWitnessProg` via `decide`. -/
 theorem spillWitness_access (ec : FuncCert) (hs : List FuncCert) (mem : UInt64 → UInt8) (host : Host)
     (hCert : checkCertFrames spillWitnessFrameCert ec hs = true) :
@@ -8595,7 +8831,7 @@ def stackRodataSpillCert : SpillProgCert :=
        false, [], [], [], []⟩,
    [("stackHelper", ⟨[(0, ⟨[(10, .stackPtr (-4128) (-4096) (-4112) (-4112))], [], [], []⟩)],
      ⟨#[10], ⟨[(10, .stackPtr (-4128) (-4096) (-4112) (-4112))], [], [], []⟩,
-       .unknown, [], [], false, false, .unknown, .unknown⟩, [], [], [], [], false, [], [], [], []⟩)], false, none⟩
+       .unknown, [], [], false, false, .unknown, .unknown⟩, [], [], [], [], false, [], [], [], []⟩)], false, none, ⟨#[], []⟩⟩
 private def witnessInput (p : Program) (fcert : FrameLayoutCert) (ec : FuncCert) (hs : List FuncCert)
     (mem : UInt64 → UInt8) (host : Host) (roBase : UInt64 := 0) : Input :=
   { ptr := ACC_MEM_LO, initMem := mem, initStackSp := STACK_MEM_LO + 4096,
@@ -8687,7 +8923,7 @@ def multiDepthSpillCert : SpillProgCert :=
     ("multiB", ⟨[(0, ⟨[], [], [], []⟩)], ⟨#[], ⟨[], [], [], []⟩, .const 0, [], [], false, false, .unknown, .unknown⟩,
       [], [], [], [], false, [], [], [], []⟩),
     ("multiA", ⟨[(0, ⟨[], [], [], []⟩)], ⟨#[], ⟨[], [], [], []⟩, .unknown, [], [], false, false, .unknown, .unknown⟩,
-      [], [], [], [], false, [], [], [], []⟩)], false, none⟩
+      [], [], [], [], false, [], [], [], []⟩)], false, none, ⟨#[], []⟩⟩
 def multiDepthInput (mem : UInt64 → UInt8) (host : Host) : Input :=
   witnessInput multiDepthProg multiDepthFrameCert multiDepthEntryCert multiDepthHelperCerts mem host
 /-- End-to-end Stage 2A non-vacuity: confirms `multiH` reaches BOTH depths `[1, 2]`, confirms sibling `multiB`
@@ -8789,7 +9025,7 @@ theorem multiDepth_reachD_trace (mem : UInt64 → UInt8) (host : Host) :
 theorem negative_uncertified_rejected :
     checkSpillProg ⟨0x300000000, ⟨[(0, ⟨[(0, .inputPtr 0 0)], [], [], []⟩)],
       ⟨#[0], ⟨[(0, .inputPtr 0 0)], [], [], []⟩, .unknown, [], [], false, false, .unknown, .unknown⟩,
-      [], [], [], [], false, [], [], [], []⟩, [], false, none⟩
+      [], [], [], [], false, [], [], [], []⟩, [], false, none, ⟨#[], []⟩⟩
       { entry := { name := "entry", params := #[0],
                    blocks := #[{ id := 0, stmts := #[.load .b8 1 0 0, .store .b8 1 0 0], term := .ret 1 }] },
         helpers := #[], rodata := .empty } = false ∧
@@ -8828,7 +9064,7 @@ def rodataClockSpillCert : SpillProgCert :=
   ⟨0x200000000,
    ⟨[(0, ⟨[(0, .inputPtr 0 0)], [], [], []⟩)],
     ⟨#[0], ⟨[(0, .inputPtr 0 0)], [], [], []⟩, .unknown, [], [], false, false, .unknown, .unknown⟩,
-    [], [], [], [], false, [], [], [], []⟩, [], false, none⟩
+    [], [], [], [], false, [], [], [], []⟩, [], false, none, ⟨#[], []⟩⟩
 private def RcLoc (x : Input) (ir : IRState) : Location → Prop
   | .block bid => bid = 0 ∧ ir.stackPtr = x.initStackSp
   | .stmts ss =>
@@ -8935,7 +9171,7 @@ def accountWalkSpillCert : SpillProgCert :=
      (2, ⟨[(2, .range 0 10485760), (1, .inputPtr 8 8), (0, .inputPtr 0 0)], [], [], []⟩)],
     ⟨#[0], ⟨[(0, .inputPtr 0 0)], [], [], []⟩, .unknown, [], [], false, false, .unknown, .unknown⟩,
     [], [], [], [], false, [], [], [], []⟩,
-   [], false, none⟩
+   [], false, none, ⟨#[], []⟩⟩
 theorem accountWalk_checkSpillProgFrame :
     checkSpillProgFrame accountWalkFrameCert accountWalkCert []
       ((STACK_MEM_LO + 4096).toNat : Int) accountWalkSpillCert accountWalkProg = true := by
@@ -9027,7 +9263,7 @@ def syscallInitSpillCert : SpillProgCert :=
    [("siblingB", ⟨[(0, ⟨[], [], [], []⟩)], ⟨#[], ⟨[], [], [], []⟩, .const 99, [], [], false, false, .unknown, .unknown⟩,
       [], [], [], [], false, [], [], [], []⟩),
     ("sysA", ⟨[(0, ⟨[], [], [], []⟩)], ⟨#[], ⟨[], [], [], []⟩, .unknown, [], [], false, false, .unknown, .unknown⟩,
-      [], [], [], [], false, [], [], [], []⟩)], false, none⟩
+      [], [], [], [], false, [], [], [], []⟩)], false, none, ⟨#[], []⟩⟩
 private theorem syscallInit_check :
     checkSpillProgFrame syscallInitFrameCert syscallInitEntryCert syscallInitHelperCerts
       ((STACK_MEM_LO + 4096).toNat : Int) syscallInitSpillCert syscallInitProg = true ∧
@@ -9232,7 +9468,7 @@ def calleeInitSpillCert : SpillProgCert :=
       ⟨#[20], ⟨[(20, .stackPtr (-4104) (-4096) (-4104) (-4104))], [], [], []⟩,
         .const 7, [], [(-4104, -4096)], false, false, .unknown, .unknown⟩, [], [], [], [], false, [], [], [], []⟩),
     ("calA", ⟨[(0, ⟨[], [], [], []⟩)], ⟨#[], ⟨[], [], [], []⟩, .unknown, [], [], false, false, .unknown, .unknown⟩,
-      [], [], [], [], false, [], [], [], []⟩)], false, none⟩
+      [], [], [], [], false, [], [], [], []⟩)], false, none, ⟨#[], []⟩⟩
 private theorem calleeInit_check :
     checkSpillProgFrame calleeInitFrameCert calleeInitEntryCert calleeInitHelperCerts
       ((STACK_MEM_LO + 4096).toNat : Int) calleeInitSpillCert calleeInitProg = true ∧

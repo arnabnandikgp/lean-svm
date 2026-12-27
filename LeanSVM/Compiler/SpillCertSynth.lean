@@ -453,7 +453,7 @@ private def reversePostorder (blks : List Block) : List Block :=
 
 private def stripWalkStep (e : SpillEnv) : SpillEnv :=
   let m := entryMap e.entries
-  normEnv ⟨e.entries.filter fun p => !(m.getD p.1 .unknown).isWalkStep, [], [], []⟩
+  normEnv ⟨e.entries.filter fun p => (m.getD p.1 .unknown).isWalkIdxFree, [], [], []⟩
 
 private def isWalkHeaderEnv (params : Array VReg) (env : SpillEnv) : Bool :=
   params.any fun p => match env.get p with | .accWalk false .any | .accIdx _ false false => true | _ => false
@@ -993,7 +993,7 @@ private def outerPass (p : Program) (initStackSp : Int) (maxDepth : Nat) (useAcc
               setAssoc acc.2.1 hf.labelPrefix { hm with summary? := some hs' }
               else acc.2.1
             (acc.1 ++ [(hf.labelPrefix, hFc)], tbl', hCalls)) ([], tbl, eCalls)
-  (⟨frameLo, eFc, helperCerts, useAccWalk, allocLo⟩, nextTbl, callsAll)
+  (⟨frameLo, eFc, helperCerts, useAccWalk, allocLo, ⟨#[], []⟩⟩, nextTbl, callsAll)
 
 /-- Fixed-point whole-program `SpillProgCert` witness synthesizer. Untrusted: callers validate the
     result with the kernel-proved sound `checkSpillProgFrame` or `checkSpillProg`. -/
@@ -1022,7 +1022,8 @@ def synthSpillProgCert (p : Program) (initStackSp : Int := 0x200001000)
     | 0 => cert
     | n' + 1 => if nextTbl == tbl && callsAll == callsPrev then cert else outer n' nextTbl callsAll
   let tbl1 := warm (maxDepth + 3) initTable []
-  outer (p.helpers.size * 2 + 4) tbl1 []
+  { outer (p.helpers.size * 2 + 4) tbl1 [] with
+    need := if p.allocates then AllocBound.computeAllocCert p maxDepth else ⟨#[], []⟩ }
 
 
 private theorem outer_entry_calleeEntry (p : Program) (frameLo eLo eHi : Int) (maxDepth : Nat)

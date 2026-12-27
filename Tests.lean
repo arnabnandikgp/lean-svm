@@ -1,3 +1,4 @@
+import LeanSVM.Verify.WalkKeepTest
 import LeanSVM.Verify.DslArithTest
 import LeanSVM.Verify.DslCertifyDiagTest
 import LeanSVM.Verify.DslAccountsMacroTest
@@ -20,6 +21,7 @@ import LeanSVM.Verify.DslSubWordAndSizeTest
 import LeanSVM.Verify.DslStoresTest
 import LeanSVM.Verify.MeaningArithTest
 import LeanSVM.Verify.MeaningHelperTest
+import LeanSVM.Verify.MeaningJoinTest
 import LeanSVM.Verify.MeaningLoopTest
 import LeanSVM.Verify.MeaningMemTest
 import LeanSVM.Verify.MeaningRefusalTest
@@ -138,3 +140,4 @@ import LeanSVM.Compiler.SpillAllocTest
 import LeanSVM.Compiler.InputAddrTest
 import LeanSVM.Compiler.SpillSafeRegionTest
 import LeanSVM.Verify.CreateTokenHandlerTest
+import LeanSVM.Verify.CpiSafeTest

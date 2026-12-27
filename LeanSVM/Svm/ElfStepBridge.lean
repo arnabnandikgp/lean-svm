@@ -1,6 +1,7 @@
 import LeanSVM.Svm.ElfStepProof
 import LeanSVM.Svm.ElfStepReadback
 import LeanSVM.Compiler.EndToEndRefusal
+import LeanSVM.Compiler.CpiInvokeSafe
 
 /-!
 # `CertifiedElf` from a compiler certificate (`lean-svm#173`)
@@ -19,6 +20,7 @@ open LeanSVM LeanSVM.SBPF LeanSVM.SBPF.AssembleSound LeanSVM.Compiler LeanSVM.Co
 open LeanSVM.Compiler.ProgramRefinement LeanSVM.Compiler.ExecutionContract LeanSVM.Verify
 open LeanSVM.Compiler.EndToEndRefusal LeanSVM.Compiler.LowerRefusal LeanSVM.Compiler.LowerSemantics LeanSVM.Compiler.CertifiedAdmissibility
 open LeanSVM.Compiler.ProgramMachine LeanSVM.Compiler.StrictElfDischargeCursor
+open LeanSVM.Compiler.HostSafeCert LeanSVM.Compiler.CpiSafe
 
 /-- The model's start as the ELF has it: `.rodata` in memory. -/
 def elfStart (rodataBase : UInt64) (rodata : ByteArray) (s : SvmState) : SvmState :=
@@ -140,6 +142,7 @@ private theorem start_of_noRodata (base : UInt64) (ro : ByteArray)
 private theorem certifiedElf_of_certificate_pair (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
     (hAsm : c.checkAsmBridge = true) (hExt : checkExternNodes c.lowerReplay.ctx = true)
     (tcb : NamedFrontendTcb c entry)
+    (calls : NoInvoke c ∨ Calls c entry)
     (independent : StartIndependent (certRodataBase c) c.optReplay.optProg.rodata entry) :
     CertifiedElf c.elfBytes entry ∧
       (c.optReplay.optProg.rodata.data.size = 0 → CertifiedOutputs c.elfBytes entry) := by
@@ -190,15 +193,20 @@ private theorem certifiedElf_of_certificate_pair (c : FullCursorReplayCertificat
       refine overlayRodata_mirror _ _ _ ?_
       have : STACK_MEM_LO.toNat ≤ 2 ^ 64 := by decide
       omega
+    have respects := solana.seesOnlyTheCall (Compiler.LowerStackCell.CellByte true) fun a cell => by
+      have low : stackCell.toNat + 8 ≤ ACC_MEM_LO.toNat := by decide
+      have := cell.2.2
+      omega
     have input : CursorRuntimeInput c x' :=
       { spEq := rfl
         privEq := rfl
         rodata := mirror
         roBound := roBound
-        cpiPriv := solana.seesOnlyTheCall priv c.cursorSpillPriv_below_acc }
+        cpiPriv := solana.seesOnlyTheCall priv c.cursorSpillPriv_below_acc
+        cellCalls := cellCalls_of_certificate c entry tcb hExt calls x' s contract' rfl mirror roBound respects }
     have entryRun' : SolanaM.runEntry (entry x'.ptr) s = (rc, post) := entryRun
     have contractAbi := StrictElfDischarge.runtimeInputContract_abiObservation contract'
-    have ha := c.toRuntimeAdmissibility contract' input
+    have ha := c.toRuntimeAdmissibility contract' input (invokeSafe_of_certificate c entry tcb hExt calls x' s contract' rfl mirror roBound respects rfl)
     have clean := c.clean_of_contract contract' input
     have start := LowerStackCell.stackStart_of contract'.inputRep.2 contract'.modelStackStart
     have assembled := fun z => assemble_sound _ _ _
@@ -316,10 +324,10 @@ private theorem certifiedElf_of_certificate_pair (c : FullCursorReplayCertificat
 
 theorem certifiedElf_of_certificate (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
     (hAsm : c.checkAsmBridge = true) (hExt : checkExternNodes c.lowerReplay.ctx = true)
-    (tcb : NamedFrontendTcb c entry)
+    (tcb : NamedFrontendTcb c entry) (calls : NoInvoke c ∨ Calls c entry)
     (independent : StartIndependent (certRodataBase c) c.optReplay.optProg.rodata entry) :
     CertifiedElf c.elfBytes entry :=
-  (certifiedElf_of_certificate_pair c entry hAsm hExt tcb independent).1
+  (certifiedElf_of_certificate_pair c entry hAsm hExt tcb calls independent).1
 
 private theorem independent_of_noRodata (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
     (hNoRo : c.optReplay.optProg.rodata.data.size = 0) :
@@ -332,15 +340,15 @@ private theorem independent_of_noRodata (c : FullCursorReplayCertificate) (entry
 
 theorem certifiedElf_of_noRodata (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
     (hAsm : c.checkAsmBridge = true) (hExt : checkExternNodes c.lowerReplay.ctx = true)
-    (hNoRo : c.optReplay.optProg.rodata.data.size = 0) (tcb : NamedFrontendTcb c entry) :
+    (hNoRo : c.optReplay.optProg.rodata.data.size = 0) (tcb : NamedFrontendTcb c entry) (calls : NoInvoke c ∨ Calls c entry) :
     CertifiedElf c.elfBytes entry :=
-  certifiedElf_of_certificate c entry hAsm hExt tcb (independent_of_noRodata c entry hNoRo)
+  certifiedElf_of_certificate c entry hAsm hExt tcb calls (independent_of_noRodata c entry hNoRo)
 
 theorem certifiedOutputs_of_noRodata (c : FullCursorReplayCertificate) (entry : Ptr → SolanaM Unit)
     (hAsm : c.checkAsmBridge = true) (hExt : checkExternNodes c.lowerReplay.ctx = true)
-    (hNoRo : c.optReplay.optProg.rodata.data.size = 0) (tcb : NamedFrontendTcb c entry) :
+    (hNoRo : c.optReplay.optProg.rodata.data.size = 0) (tcb : NamedFrontendTcb c entry) (calls : NoInvoke c ∨ Calls c entry) :
     CertifiedOutputs c.elfBytes entry :=
-  (certifiedElf_of_certificate_pair c entry hAsm hExt tcb (independent_of_noRodata c entry hNoRo)).2 hNoRo
+  (certifiedElf_of_certificate_pair c entry hAsm hExt tcb calls (independent_of_noRodata c entry hNoRo)).2 hNoRo
 
 /-- The handler that the model starts with sees only the call. -/
 theorem defaultCpiHandler_sees_only_the_call : SeesOnlyTheCall defaultCpiHandler (fun _ _ => none) :=

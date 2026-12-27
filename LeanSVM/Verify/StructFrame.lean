@@ -8,9 +8,6 @@
     2. `ArraySlotFrame base hdrSz stride count`: non-wrapping fixed-stride slot arrays above
        `STACK_MEM_HI`, with `arraySlot_spanValid`, `arraySlot_disj_hdr`, `arraySlot_disj_other`,
        and `arraySlot_write_preserves_hdr*` / `arraySlot_write_preserves_other_slot*`.
-
-  Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
-  ZERO `sorry`, ZERO `axiom`, ZERO `bv_decide`, ZERO `native_decide`, ZERO heartbeat bumps.
 -/
 import LeanSVM.Verify.HandlerScaffolding
 

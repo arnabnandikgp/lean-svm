@@ -9,11 +9,8 @@
        `readElem_eq_of_hdr_write`, `readElem_eq_of_memStackOr`, and `readElem_eq_readBytes`
        (`serializeTx` / `commitTx` readbacks).
     3. Generic bounded-array scans (`forLoop`, `arrayForAll`, `arrayFindFirst`, `arrayCount`,
-       `arrayFold`, plus arbitrary `LoopAuto`-shape `go` loops) with BOTH backward safety AND
+       `arrayFold`, plus arbitrary `LoopAuto`-shape `go` loops) with both backward safety and
        forward constructive specs (including `StackRoom` budgets).
-
-  Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
-  ZERO `sorry`, ZERO `axiom`, ZERO `bv_decide`, ZERO `native_decide`, ZERO heartbeat bumps.
 -/
 import LeanSVM.Verify.TypedArray
 import LeanSVM.Verify.LoopAutoCore

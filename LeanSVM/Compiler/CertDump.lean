@@ -32,6 +32,7 @@ import LeanSVM.Compiler.HostSafeCert
 import LeanSVM.Compiler.StrictElfDischargeCursor
 import LeanSVM.Compiler.CertChunk
 import LeanSVM.Compiler.CellCheck
+import LeanSVM.Compiler.FramePlaced
 import LeanSVM.SBPF.UniqueLabels
 
 set_option autoImplicit false
@@ -339,36 +340,12 @@ private def renderSpillCert (name : String) (c : SpillReachability.SpillProgCert
   let helpers := c.helpers.zipIdx
   func s!"{name}Fn_0" c.entry ++
   "".intercalate (helpers.map fun (h, i) => func s!"{name}Fn_{i + 1}" h.2) ++
+  s!"def {name}Need : _root_.LeanSVM.Compiler.AllocBound.AllocCert :=\n  " ++
+  fmtCompact 2 s!"⟨{reprStr c.need.entry}, {reprStr c.need.helpers}⟩" ++ "\n\n" ++
   s!"def {name} : {r}SpillProgCert where\n" ++
   s!"  frameLo := {reprStr c.frameLo}\n  entry := {name}Fn_0\n  helpers :=\n    " ++
   wrapLines 4 116 ("[" ++ ", ".intercalate (helpers.map fun (h, i) => s!"({reprStr h.1}, {name}Fn_{i + 1})") ++ "]") ++
-  s!"\n  useAccWalk := {reprStr c.useAccWalk}\n  allocLo := {reprStr c.allocLo}\n\n"
-
-/-- `checkAllocBound` in steps (`AllocBound.checkAllocBound_of_fixpoint`), as theorem `name`. -/
-private def renderAllocBound (name prog depth : String) (p : Program) (maxDepth : Nat) : String := Id.run do
-  let a := "_root_.LeanSVM.Compiler.AllocBound."
-  let cap := AllocBound.room maxDepth + 1
-  let start : AllocBound.AllocCert := ⟨#[], []⟩
-  let lit (c : AllocBound.AllocCert) := fmtCompact 2 s!"⟨{reprStr c.entry}, {reprStr c.helpers}⟩"
-  let def_ (i : Nat) (c : AllocBound.AllocCert) := s!"def {name}Cert_{i} : {a}AllocCert :=\n  {lit c}\n\n"
-  let mut c := start
-  let mut steps := 0
-  let mut out := def_ 0 start
-  while AllocBound.round p cap c != c && steps ≤ AllocBound.blockCount p do
-    c := AllocBound.round p cap c
-    out := out ++ def_ (steps + 1) c ++
-      s!"theorem {name}Step_{steps} : {a}round {prog} ({a}room {depth} + 1) {name}Cert_{steps}\n" ++
-      s!"    = {name}Cert_{steps + 1} := by decide +kernel\n\n"
-    steps := steps + 1
-  -- One theorem per suffix, stated so that the elaborator matches names and never evaluates a round.
-  let tail := "".intercalate ((List.range (steps + 1)).reverse.map fun i =>
-    let count := if i == steps then "0" else s!"({steps - i - 1} + 1)"
-    s!"theorem {name}Tail_{i} : {a}rounds {prog} ({a}room {depth} + 1) {count} {name}Cert_{i} = {name}Cert_{steps} :=\n" ++
-    (if i == steps then "  rfl\n\n" else s!"  {a}rounds_cons {name}Step_{i} {name}Tail_{i + 1}\n\n"))
-  return out ++ tail ++
-    s!"theorem {name} : {a}checkAllocBound {prog} {depth} = true :=\n" ++
-    s!"  {a}checkAllocBound_of_fixpoint (c := {name}Cert_{steps}) (by decide +kernel)\n" ++
-    s!"    {name}Tail_0 (by decide +kernel) (by decide +kernel)\n\n"
+  s!"\n  useAccWalk := {reprStr c.useAccWalk}\n  allocLo := {reprStr c.allocLo}\n  need := {name}Need\n\n"
 
 /-- The text of a spill check in three places. `data` are definitions that go with the certificate's data,
     each of `units` needs that data only and may be compiled apart, and `compose` puts them together. -/
@@ -564,7 +541,6 @@ private def renderCellFields (param : VReg) : String :=
     and its certificates by `ec`, `hs` and `prog`, which the data must define. Theorem `name` states them by
     `goalEc`, `goalHs` and `goalProg`, the same values. -/
 private def renderSpillChecks (name frame ec hs cert prog goalEc goalHs goalProg : String) (maxDepth : Nat)
-    (allocates : Bool)
     (data : Nat → Option (SpillReachability.SpillNodeData × SpillReachability.SpillFuncCert × Func))
     (certV : SpillReachability.SpillProgCert) (p : Program) : SpillText :=
   let r := "_root_.LeanSVM.Compiler.SpillReachability."
@@ -583,14 +559,8 @@ private def renderSpillChecks (name frame ec hs cert prog goalEc goalHs goalProg
       else whole u
     | none => whole u
   let head :=
-    if allocates then
-      renderAllocBound s!"{name}Alloc" prog s!"{frame}.maxDepth" p maxDepth ++
-      s!"theorem {name}Head : {r}spillProgHead {frame}\n" ++
-      s!"    {sp} {cert} {prog} = true :=\n" ++
-      s!"  {r}spillProgHead_of_bound (by decide +kernel) {name}Alloc\n\n"
-    else
-      s!"theorem {name}Head : {r}spillProgHead {frame}\n" ++
-      s!"    {sp} {cert} {prog} = true := by decide +kernel\n\n"
+    s!"theorem {name}Head : {r}spillProgHead {frame}\n" ++
+    s!"    {sp} {cert} {prog} = true := by decide +kernel\n\n"
   let nodes := (0 :: ((List.range n).filter called).map (· + 1)).map node
   let helper (i : Nat) : String :=
     if called i then s!"  | {i}, _ => Or.inr {name}Node_{i + 1}\n"
@@ -876,7 +846,8 @@ private def renderMachineChecks (name spec func : String) (s : FuncCertSpec) (of
     s!"theorem {name}{suffix} : {w}{stmt} = true := by decide +kernel"
   let parts := [part "Code" s!"checkFrameCode {spec} wholeInsns {offset} {size}",
     part "Refine" s!"checkFrameRefine {spec} optProg {func}",
-    part "Placed" s!"checkFramePlaced wholeInsns {offset} {size}",
+    s!"theorem {name}Placed : {w}checkFramePlaced wholeInsns {offset} {size} = true :=\n" ++
+      s!"  {w}checkFramePlaced_of_unique _ _ _ asmLabels",
     part "Shape" s!"checkFrameShape {spec} wholeInsns {func} {offset} {size}"]
   (thms ++ parts, join)
 
@@ -946,6 +917,7 @@ def importLines (targetMod : String) (allocates : Bool) : String :=
   "import LeanSVM.Compiler.ForwardPieces\n" ++
   "import LeanSVM.Compiler.MachineReplayFast\n" ++
   "import LeanSVM.Compiler.DataLenBoundsCertify\n" ++
+  "import LeanSVM.Compiler.FramePlaced\n" ++
   "import LeanSVM.SBPF.UniqueLabels\n" ++
   (if allocates then "import LeanSVM.Compiler.CellCheck\n" else "")
 
@@ -1002,7 +974,10 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
         CellCheck.checkArity norm &&
         HostSafeCert.checkCertAllocMatch norm (CellCheck.noSpill norm.entry)
           (norm.helpers.toList.map CellCheck.noSpill) do
-      throw "renderCursorCertModule: a load or store of a buffer is not shown to stay off the stack cell"
+      throw ("renderCursorCertModule: a load or store of a buffer is not shown to stay off the stack cell" ++
+        if HostSafeCert.programUsesSyscall res.optProg "sol_invoke_signed_c" then
+          ", or a call to another program passes account infos that are not in a stack buffer of the program"
+        else "")
     unless HostSafeCert.checkHostSafeAlloc layout res.entryCert res.helperCerts sp spillCert res.optProg &&
         HostSafeCert.checkHostSafeAlloc cellFrame (CellCheck.noSpill norm.entry)
           (norm.helpers.toList.map CellCheck.noSpill) sp cellSpill norm do
@@ -1103,9 +1078,9 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
     "    fun _ _ _ _ _ => _root_.LeanSVM.Compiler.HostSafeCert.syscallRodataOk_of_checkAllocSyscalls\n" ++
     "      (by decide +kernel) certSpill"
   let allocHostLine :=
-    "    fun _ _ hRic hSp hPriv _ => _root_.LeanSVM.Compiler.CellCheck.hostSafe_of_alloc (by decide +kernel)\n" ++
+    "    fun _ _ hRic hSp hPriv _ invoke => _root_.LeanSVM.Compiler.CellCheck.hostSafe_of_alloc (by decide +kernel)\n" ++
     "      certFrameLayout certFrames certSpill\n" ++
-    s!"      (entryParam := {entryParam}) (by kernel_rfl) (by kernel_rfl) hRic hSp hPriv"
+    s!"      (entryParam := {entryParam}) (by kernel_rfl) (by kernel_rfl) hRic hSp hPriv invoke"
   let (rodataHostLine, hostSafeLine) ←
     if allocates then
       pure (allocRodataLine, allocHostLine)
@@ -1113,7 +1088,7 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
       pure
         ("    fun _ _ _ _ _ => .inl (" ++
           "_root_.LeanSVM.Compiler.HostSafeCert.syscallPreservesRodata_of_checkHostSafePure (by decide +kernel))",
-         "    fun _ _ _ _ _ _ => _root_.LeanSVM.Compiler.HostSafeCert.hostSafe_of_checkHostSafePure " ++
+         "    fun _ _ _ _ _ _ _ => _root_.LeanSVM.Compiler.HostSafeCert.hostSafe_of_checkHostSafePure " ++
          "(by decide +kernel)")
     else if useStatic then
       pure
@@ -1122,7 +1097,7 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
           "      (fcert := frameCert) (ec := entryCertSpec.toFuncCert)\n" ++
           "      (hs := helperCertSpecs.map (·.toFuncCert)) (priv := fun _ => _root_.False)\n" ++
           "      (by decide +kernel) (by decide +kernel) (hSp ▸ by decide +kernel) (hSp ▸ by decide +kernel) hRo)",
-         "    fun _ _ _ hSp _ _ => _root_.LeanSVM.Compiler.HostSafeCert.hostSafe_of_checkHostSafeStatic\n" ++
+         "    fun _ _ _ hSp _ _ _ => _root_.LeanSVM.Compiler.HostSafeCert.hostSafe_of_checkHostSafeStatic\n" ++
           "      (fcert := frameCert) (by decide +kernel) (by decide +kernel) (by decide +kernel)\n" ++
           "      (by decide +kernel) (hSp ▸ by decide +kernel) (hSp ▸ by decide +kernel)")
     else
@@ -1130,7 +1105,7 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
         ("    fun x s hRic hSp hRo => .inl (_root_.LeanSVM.Compiler.HostSafeCert.syscallPreservesRodata_of_checkHostSafe\n" ++
           "      (fcert := frameCert) (by decide +kernel) (by decide +kernel) (hSp ▸ by decide +kernel)\n" ++
           s!"      (hSp ▸ by decide +kernel) hRo ({witness} x s hRic hSp))",
-         "    fun x s hRic hSp _ _ => _root_.LeanSVM.Compiler.HostSafeCert.hostSafe_of_checkHostSafe\n" ++
+         "    fun x s hRic hSp _ _ _ => _root_.LeanSVM.Compiler.HostSafeCert.hostSafe_of_checkHostSafe\n" ++
           "      (fcert := frameCert) (by decide +kernel) (by decide +kernel) (by decide +kernel)\n" ++
           s!"      (by decide +kernel) (hSp ▸ by decide +kernel) (hSp ▸ by decide +kernel) ({witness} x s hRic hSp)")
   let header :=
@@ -1201,14 +1176,14 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
       let ec := "(_root_.LeanSVM.Compiler.CellCheck.noSpill normProg.entry)"
       let hs := "(normProg.helpers.toList.map _root_.LeanSVM.Compiler.CellCheck.noSpill)"
       renderSpillChecks "cellSpillCheck" "cellFrame" ec hs "cellSpill" "normProg" ec hs "normProg"
-        cellFrame.maxDepth true
+        cellFrame.maxDepth
         (SpillReachability.spillNodeInfo cellFrame (CellCheck.noSpill norm.entry)
           (norm.helpers.toList.map CellCheck.noSpill) sp cellSpill norm) cellSpill norm
     else ⟨"", [], ""⟩
   let certChecks : SpillText :=
     renderSpillChecks "certSpill" "frameCert" "entryCertSpec.toFuncCert" "(helperCertSpecs.map (·.toFuncCert))"
       "spillCert" "optProg" "machReplay.entryReplay.fc" "(machReplay.helperReplays.map (·.fc))" "optReplay.optProg"
-      layout.maxDepth allocates
+      layout.maxDepth
       (SpillReachability.spillNodeInfo layout res.entryCert res.helperCerts sp spillCert res.optProg)
       spillCert res.optProg
   -- The text is encoded in pieces from literals: the kernel appends byte arrays a byte at a time, and one
@@ -1378,18 +1353,13 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
     "    sysRodataOk :=\n" ++ rodataHostLine ++ ",\n" ++
     "    hostSafe :=\n" ++ hostSafeLine ++ ",\n" ++
     (if allocates then
-      "    cellClean := fun _ _ valid ptr memory zero spEq mirror bound =>\n" ++
+      "    cellClean := fun _ _ valid ptr memory zero spEq mirror bound calls =>\n" ++
       "      _root_.LeanSVM.Compiler.CellCheck.cellClean_of_check (optProg := optReplay.optProg) rawCellCheck\n" ++
-      "        valid ptr memory zero (by kernel_rfl) spEq mirror bound }\n\n"
+      "        valid ptr memory zero (by kernel_rfl) spEq mirror bound calls }\n\n"
     else
-      "    cellClean := fun _ _ _ _ _ _ _ _ _ =>\n" ++
+      "    cellClean := fun _ _ _ _ _ _ _ _ _ _ =>\n" ++
       "      _root_.LeanSVM.Compiler.LowerStackCell.CellClean.of_no_alloc (by decide +kernel) }\n\n") ++
     (if premise then "" else
-      "-- That no label occurs twice is checked on numbers: comparing the names takes the kernel time and\n" ++
-      "-- memory that grow with the square of their count.\n" ++
-      "theorem asmLabels : _root_.LeanSVM.SBPF.AssembleBridge.uniqueLabels\n" ++
-      "    (_root_.LeanSVM.SBPF.AssembleBridge.labelNames wholeInsns.toList) = true :=\n" ++
-      "  _root_.LeanSVM.SBPF.AssembleBridge.uniqueLabels_of_allFresh _ (by decide +kernel)\n" ++
       "theorem certAsm : fullCert.checkAsmBridge = true := by\n" ++
       "  have h : fullCert.machineReplay.whole = wholeInsns := _root_.rfl\n" ++
       "  simp only [_root_.LeanSVM.Compiler.StrictElfDischargeCursor.FullCursorReplayCertificate.checkAsmBridge,\n" ++
@@ -1409,6 +1379,8 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
       "        optReplay.optProg.rodata.size ≤ _root_.LeanSVM.Verify.STACK_MEM_LO.toNat)) = true := by\n" ++
       "  decide +kernel\n\n"
     else "") ++
+    -- The older statement is not written for a program that calls others.
+    (if HostSafeCert.programUsesSyscall res.optProg "sol_invoke_signed_c" then "" else
     "/-- Auditor-facing `ChainRefines`. Its premises are exactly the binders below. -/\n" ++
     "theorem chainRefines_of_tcb\n" ++
     (if premise then "    (hSys : SyscallWitness)\n" else "") ++
@@ -1426,11 +1398,18 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
     s!"      _root_.{entryDecl} :={if premise then " by" else ""}\n" ++
     (if premise then
       s!"  have hAsm : {certRef}.checkAsmBridge = true := asmChecks\n" ++
-      s!"  exact {certRef}.toChainRefines_defaultCpi _root_.{entryDecl} hAsm hTcb never\n\n"
-    else s!"  {certRef}.toChainRefines_defaultCpi _root_.{entryDecl} certAsm hTcb never\n\n") ++
+      s!"  exact {certRef}.toChainRefines_defaultCpi _root_.{entryDecl} hAsm (by decide +kernel) hTcb never\n\n"
+    else s!"  {certRef}.toChainRefines_defaultCpi _root_.{entryDecl} certAsm (by decide +kernel) hTcb never\n\n")) ++
     DataLenBounds.renderReadBoundsSection res.optProg ++
     s!"end {modName}\n"
-  return { header, base := dataDefs ++ cellData ++ cellChecks.data ++ certChecks.data ++ factsDefs,
+  -- The chunk modules place each function's labels by this.
+  let asmLabels :=
+    "-- That no label occurs twice is checked on numbers: comparing the names takes the kernel time and\n" ++
+    "-- memory that grow with the square of their count.\n" ++
+    "theorem asmLabels : _root_.LeanSVM.SBPF.AssembleBridge.uniqueLabels\n" ++
+    "    (_root_.LeanSVM.SBPF.AssembleBridge.labelNames wholeInsns.toList) = true :=\n" ++
+    "  _root_.LeanSVM.SBPF.AssembleBridge.uniqueLabels_of_allFresh _ (by decide +kernel)\n\n"
+  return { header, base := dataDefs ++ asmLabels ++ cellData ++ cellChecks.data ++ certChecks.data ++ factsDefs,
            chunks := chunkThms ++ machThms ++ optThms,
            side := elfDefs :: pieceUnits.toList ++ cellChecks.units ++ certChecks.units, rest := replayDefs }
 

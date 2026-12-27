@@ -13,9 +13,6 @@
     4. Bounded typed loop combinators (`foldSlots`, `forEachSlot`, `findFirstSlot`) built
        on `LoopFrame` / `forRange` with invariant, `MemStackOr`/`WritesWithin`,
        `SvmCpiPres`/`SvmMetaPres`, and functional `arraySnapshot` / `findFirst` specs.
-
-  Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
-  ZERO `sorry`, ZERO `axiom`, ZERO `bv_decide`, ZERO `native_decide`, ZERO heartbeat bumps.
 -/
 import LeanSVM.Verify.StructFrame
 import LeanSVM.Verify.LoopFrame

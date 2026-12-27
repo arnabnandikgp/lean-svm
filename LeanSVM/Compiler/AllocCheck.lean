@@ -20,7 +20,7 @@ open LeanSVM.Compiler ProgramRefinement
 structure AllocCert where
   entry : Array Nat
   helpers : List (String × Array Nat)
-  deriving DecidableEq, Repr
+  deriving DecidableEq, Repr, Inhabited
 
 def AllocCert.helper (cert : AllocCert) (lbl : String) : Array Nat :=
   (cert.helpers.lookup lbl).getD #[]
@@ -104,48 +104,6 @@ def computeAllocCert (p : Program) (maxDepth : Nat) : AllocCert :=
 
 def checkAllocBound (p : Program) (maxDepth : Nat) : Bool :=
   verifyAllocCert p maxDepth (computeAllocCert p maxDepth)
-
-/-! ### The same check in steps
-
-The kernel cannot evaluate all the rounds of `computeAllocCert` in one declaration of a large program. -/
-
-theorem rounds_cons {p : Program} {cap n : Nat} {c0 c1 c2 : AllocCert} (h : round p cap c0 = c1)
-    (t : rounds p cap n c1 = c2) : rounds p cap (n + 1) c0 = c2 := by
-  show rounds p cap n (round p cap c0) = c2
-  rw [h]
-  exact t
-
-theorem rounds_fixpoint {p : Program} {cap : Nat} {c : AllocCert} (h : round p cap c = c) (n : Nat) :
-    rounds p cap n c = c := by
-  induction n with
-  | zero => rfl
-  | succ n ih =>
-    show rounds p cap n (round p cap c) = c
-    rw [h]
-    exact ih
-
-theorem checkAllocBound_of_fixpoint {p : Program} {maxDepth k : Nat} {c : AllocCert}
-    (hk : k ≤ blockCount p + 1) (hr : rounds p (room maxDepth + 1) k ⟨#[], []⟩ = c)
-    (hf : round p (room maxDepth + 1) c = c) (hv : verifyAllocCert p maxDepth c = true) :
-    checkAllocBound p maxDepth = true := by
-  have all : rounds p (room maxDepth + 1) (blockCount p + 1) ⟨#[], []⟩ = c := by
-    have more : ∀ (n m : Nat) (c0 : AllocCert), rounds p (room maxDepth + 1) n c0 = c →
-        rounds p (room maxDepth + 1) (n + m) c0 = c := by
-      intro n
-      induction n with
-      | zero =>
-        intro m c0 h
-        rw [Nat.zero_add, (show c0 = c from h)]
-        exact rounds_fixpoint hf m
-      | succ n ih =>
-        intro m c0 h
-        rw [Nat.succ_add]
-        exact ih m _ h
-    have h := more k (blockCount p + 1 - k) _ hr
-    rwa [Nat.add_sub_cancel' hk] at h
-  unfold checkAllocBound computeAllocCert
-  rw [all]
-  exact hv
 
 /-- Why `checkAllocBound` refused. -/
 def explainAllocBound (p : Program) (maxDepth : Nat) : Option String :=

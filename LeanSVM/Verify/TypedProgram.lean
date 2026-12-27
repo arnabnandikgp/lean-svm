@@ -48,8 +48,8 @@ theorem lift_pubkeyEq_keys {c : Chain} {metas : List TxAccMeta} {signers : List 
 
 end TxSlotBundle
 
-/-- **1-Line `CPI.tokenTransferCheckedSigned` + `svm_struct` Bridge**:
-    Preserves ANY `svm_struct`-generated `<Struct>.read` across `CPI.tokenTransferCheckedSigned`
+/-- `CPI.tokenTransferCheckedSigned` with `svm_struct`:
+    Preserves any `svm_struct`-generated `<Struct>.read` across `CPI.tokenTransferCheckedSigned`
     for any target slot `iTarget ∉ {iSrc, iDst}` in a `TxSlotBundle`. -/
 theorem splTransferCheckedSigned_bundle_preserves_struct_read
     {α : Type} (readFn : SvmState → Ptr → α) {sz : UInt64}
@@ -85,7 +85,7 @@ theorem splTransferCheckedSigned_bundle_preserves_struct_read
   rw [u64_add_0] at hSub
   exact ⟨hAgree hSv hSub, hAll⟩
 
-/-- Preserve BOTH `sa.readHdr`, `sa.slotView`, and `sa.slotList` of a `TypedStructArray`
+/-- Preserve both `sa.readHdr`, `sa.slotView`, and `sa.slotList` of a `TypedStructArray`
     across `CPI.tokenTransferCheckedSigned` in `TxSlotBundle`. -/
 theorem splTransferCheckedSigned_bundle_preserves_structArray
     {H E : Type} (sa : TypedStructArray H E)
@@ -127,7 +127,7 @@ theorem splTransferCheckedSigned_bundle_preserves_structArray
            TypedStructArray.arrBase] using hG
   exact ⟨hHdr, hView, hSnap, hAll⟩
 
-/-- **Zero-Boilerplate User-Signed `CPI.tokenTransferChecked` Bundle Frame**:
+/-- Frame of a user-signed `CPI.tokenTransferChecked` in a bundle:
     Preserves any target slot `iTarget ∉ {iSrc, iDst}` and returns exact SPL balance updates. -/
 theorem splTransfer_bundle_preserves_slot
     {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey} {k : Nat}
@@ -269,7 +269,7 @@ theorem splTransfer_bundle_preserves_slot
     · exact hSigA
   exact ⟨hDataU, hSlotU, hBalLe, hNoOv, hSB, hDB, hSigAuth⟩
 
-/-- Preserve ANY `svm_struct` `<Struct>.read` across user-signed `CPI.tokenTransferChecked`
+/-- Preserve any `svm_struct` `<Struct>.read` across user-signed `CPI.tokenTransferChecked`
     in a `TxSlotBundle`. -/
 theorem splTransfer_bundle_preserves_struct_read
     {α : Type} (readFn : SvmState → Ptr → α) {sz : UInt64}
@@ -308,7 +308,7 @@ theorem splTransfer_bundle_preserves_struct_read
   rw [u64_add_0] at hSub
   exact hAgree hSv hSub
 
-/-- Preserve BOTH `sa.readHdr`, `sa.slotView`, and `sa.slotList` of a `TypedStructArray`
+/-- Preserve both `sa.readHdr`, `sa.slotView`, and `sa.slotList` of a `TypedStructArray`
     across user-signed `CPI.tokenTransferChecked` in `TxSlotBundle`. -/
 theorem splTransfer_bundle_preserves_structArray
     {H E : Type} (sa : TypedStructArray H E)
@@ -432,7 +432,7 @@ theorem splTransfer_bundle_commitTx
   have hC := SplTokenSpecs.commitTx_tokenTransferChecked_ok b.hB hPol S hSrcLam hDstLam hHand hSpLo hSpHi hOk
   exact ⟨hC.1, hC.2.1, hC.2.2.1⟩
 
-/-- **1-Call DeFi Bridge for Account Mutation + User-Signed `CPI.tokenTransferChecked`**:
+/-- 1-Call DeFi Bridge for Account Mutation + User-Signed `CPI.tokenTransferChecked`:
     Combines `TypedStructArray` preservation, `commitTx` account readback for `iTarget`,
     SPL balance credit/debit on `iSrc`/`iDst`, and preservation of all untouched accounts. -/
 theorem splTransfer_bundle_structArray_commitTx

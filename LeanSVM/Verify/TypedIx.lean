@@ -1,6 +1,6 @@
 /-
   LeanSVM.Verify.TypedIx
-  Zero-Overhead Typed Instruction-Data Decoders & `TxSlotBundle` / `serializeTx` Readback (`Gap 8`):
+  Typed instruction-data decoders & `TxSlotBundle` / `serializeTx` Readback:
     1. `@[inline]` wraparound-free decoders: `ixRequireMinLen`, `ixReadU8`, `ixReadU16`,
        `ixReadU32`, `ixReadU64`, `ixReadOptU8`, `ixReadOptU64`, `ixReadPubkey`
        (all accepting optional `err : UInt64 := Err.invalidInstructionData`).
@@ -9,9 +9,6 @@
     3. Direct `serializeTx` & `TxSlotBundle` readback lemmas bridging directly to
        `ixData : ByteArray` (both at `b.sPre` and across `MemStackOr` / `AccMemUnchanged`).
     4. Self-contained pure-kernel smoke test (`smoke_typed_ix_decode`).
-
-  Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
-  ZERO `sorry`, ZERO `axiom`, ZERO `bv_decide`, ZERO `native_decide`, ZERO heartbeat bumps.
 -/
 import LeanSVM.Verify.TxUnpack
 import LeanSVM.Verify.MonadPres
