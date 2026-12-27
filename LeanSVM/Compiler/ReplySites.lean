@@ -22,6 +22,13 @@ def readable (floor : Nat) (v : SpillVal) (n : Nat) : Bool :=
     | .noFrame f room => decide (0x200001000 + f ≥ (floor : Int) ∧ n ≤ room)
     | _ => false
 
+/-- A clean caller-owned range has a separate, reachability-derived
+visibility proof. Never infer that fact from its size alone. -/
+def copySource (floor : Nat) (v : SpillVal) (n : Nat) : Bool :=
+  readable floor v n || match v with
+    | .callerBox true bytes _ => decide (n ≤ bytes)
+    | _ => false
+
 def want (s : String) := s == "sol_get_return_data" || s == "sol_memcmp_" || s == "sol_memcpy_"
 
 def check (floor : Nat) (site : HostCall × SpillEnv) : Bool :=
@@ -37,7 +44,7 @@ def check (floor : Nat) (site : HostCall × SpillEnv) : Bool :=
     | _ => false
   | "sol_memcpy_" =>
     match arg 2 with
-    | .const n => readable floor (arg 1) n.toNat && buffer floor (arg 0) n.toNat
+    | .const n => copySource floor (arg 1) n.toNat && buffer floor (arg 0) n.toNat
     | _ => false
   | _ => false
 
@@ -48,7 +55,7 @@ def checked (layout : FrameLayoutCert) (ec : FuncCert) (hs : List FuncCert) (sp 
 variable {floor : Nat} {D : Ptr → Prop} {walk? : Option SpillWalkSpec} {k : Nat} {sp frameLo : Int}
   {v : SpillVal} {p : Ptr} {n : Nat}
 
-private theorem buffer_sound (m : ValModelsOpt walk? k sp frameLo v p)
+theorem buffer_sound (m : ValModelsOpt walk? k sp frameLo v p)
     (ok : buffer floor v n = true) :
     floor ≤ p.toNat ∧ p.toNat + n ≤ stackCell.toNat := by
   unfold buffer at ok
@@ -142,13 +149,38 @@ theorem compare_visible {env : SpillEnv} {ir : IRState} {dst : Option VReg} {arg
     exact ⟨readable_sound m0 outside backend a, readable_sound m1 outside backend b⟩
   · contradiction
 
+def BoxReads (D : Ptr → Prop) (env : SpillEnv) (ir : IRState) : Prop :=
+  ∀ r n z, env.get r = .callerBox true n z → ∀ i < n, ¬ D (ir.vregs r + UInt64.ofNat i)
+
+private theorem source_visible {env : SpillEnv} {ir : IRState} {args : Array VReg}
+    (models : SpillEnvModels (ir.stackPtr.toNat : Int) frameLo env ir walk? false)
+    (boxes : BoxReads D env ir)
+    (outside : ∀ a, D a → a.toNat < floor ∨ stackCell.toNat ≤ a.toNat)
+    (backend : ∀ a, D a → STACK_MEM_LO.toNat ≤ a.toNat ∧ a.toNat < ACC_MEM_LO.toNat)
+    (pass : copySource floor ((args[1]?.map env.get).getD .unknown) n = true) :
+    BytesVisible D (evalCallArgs ir args).2.1 n := by
+  obtain ⟨_, m⟩ := arg_model models args 1
+  rcases Bool.or_eq_true_iff.mp pass with normal | box
+  · exact readable_sound m outside backend normal
+  · by_cases h : 1 < args.size
+    · simp only [Array.getElem?_eq_getElem h, Option.map_some, Option.getD_some] at box
+      split at box
+      · rename_i cap zone eq
+        have bound : n ≤ cap := of_decide_eq_true box
+        change BytesVisible D (if h : 1 < args.size then ir.vregs args[1] else 0) n
+        rw [dite_eq_left h]
+        exact read_visible fun i hi => boxes _ _ _ eq i (Nat.lt_of_lt_of_le hi bound)
+      · contradiction
+    · simp only [Array.getElem?_eq_none (Nat.le_of_not_lt h), Option.map_none, Option.getD_none] at box
+      contradiction
+
 theorem copy_visible {env : SpillEnv} {ir : IRState} {dst : Option VReg} {args : Array VReg}
     (models : SpillEnvModels (ir.stackPtr.toNat : Int) frameLo env ir walk? false)
     (outside : ∀ a, D a → a.toNat < floor ∨ stackCell.toNat ≤ a.toNat)
     (backend : ∀ a, D a → STACK_MEM_LO.toNat ≤ a.toNat ∧ a.toNat < ACC_MEM_LO.toNat)
+    (boxes : BoxReads D env ir)
     (pass : check floor ((dst, "sol_memcpy_", args), env) = true) :
     BytesVisible D (evalCallArgs ir args).2.1 (evalCallArgs ir args).2.2.1.toNat := by
-  obtain ⟨_, m1⟩ := arg_model models args 1
   obtain ⟨_, m2⟩ := arg_model models args 2
   simp only [check] at pass
   split at pass
@@ -156,7 +188,7 @@ theorem copy_visible {env : SpillEnv} {ir : IRState} {dst : Option VReg} {args :
     rw [eq] at m2
     have en : (evalCallArgs ir args).2.2.1 = n := by cases walk? <;> exact m2
     rw [en]
-    exact readable_sound m1 outside backend (Bool.and_eq_true_iff.mp pass).1
+    exact source_visible (args := args) models boxes outside backend (Bool.and_eq_true_iff.mp pass).1
   · contradiction
 
 theorem site_safe {env : SpillEnv} {ir : IRState} {dst : Option VReg} {args : Array VReg}
@@ -164,6 +196,7 @@ theorem site_safe {env : SpillEnv} {ir : IRState} {dst : Option VReg} {args : Ar
     (models : SpillEnvModels (ir.stackPtr.toNat : Int) frameLo env ir walk? false)
     (below : ∀ a, D a → a.toNat < floor ∨ stackCell.toNat ≤ a.toNat) (active : ∀ a, prot a → D a)
     (backend : ∀ a, D a → STACK_MEM_LO.toNat ≤ a.toNat ∧ a.toNat < ACC_MEM_LO.toNat)
+    (boxes : BoxReads D env ir)
     (pass : check floor ((dst, sym, args), env) = true) :
     SyscallArgsSafe D prot priv sym (evalCallArgs ir args) md ir.mem machMem := by
   let arg (i : Nat) := (args[i]?.map env.get).getD .unknown
@@ -209,7 +242,8 @@ theorem site_safe {env : SpillEnv} {ir : IRState} {dst : Option VReg} {args : Ar
       rw [en]
       intro _ _
       obtain ⟨a, b⟩ := Bool.and_eq_true_iff.mp pass
-      exact ⟨readable_sound m1 below backend a, write_apart m0 belowProt b (Nat.le_refl _)⟩
+      exact ⟨source_visible (args := args) models boxes below backend a,
+        write_apart m0 belowProt b (Nat.le_refl _)⟩
     · contradiction
   · contradiction
 

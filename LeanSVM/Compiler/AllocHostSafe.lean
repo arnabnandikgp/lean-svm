@@ -57,7 +57,8 @@ def checkHostSafeAlloc (fcert : FrameLayoutCert) (ec : FuncCert) (hs : List Func
   checkAllocSyscalls p && ((hasOnlySyscallsIn staticHostSyscalls p ||
     PdaWitness.checkPdaArgs (spillSites fcert ec hs initStackSp scert p PdaWitness.isPdaSym) p) &&
     checkReturnSites fcert ec hs initStackSp scert p && (ReplySites.checked fcert ec hs initStackSp scert p &&
-      PdaWitness.checkLogArgs (spillSites fcert ec hs initStackSp scert p PdaWitness.isLog) p))
+      PdaWitness.checkLogArgs (spillSites fcert ec hs initStackSp scert p PdaWitness.isLog) p scert
+        (AllocBound.frameTop fcert.maxDepth)))
 
 theorem syscallRodataOk_of_checkAllocSyscalls {fcert : FrameLayoutCert} {scert : SpillProgCert} {p : Program}
     {ec : FuncCert} {hs : List FuncCert} {initStackSp : Int} {x : Input}
@@ -166,9 +167,10 @@ theorem hostSafe_of_checkHostSafeAlloc {fcert : FrameLayoutCert} {scert : SpillP
       SyscallArgsSafe D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved)
         x.privateRegion sym (evalCallArgs ir args) env ir.mem machMem := by
     intro wanted
-    obtain ⟨e, found, models⟩ := reach_site_env walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero hr wanted
+    obtain ⟨e, found, models, boxes⟩ := reach_site_env_boxes walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero hr wanted
     obtain ⟨_, below, _⟩ := reach_alloc_inside walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero some
     refine ReplySites.site_safe models (fun a h => .inl (below a (hPrivEq ▸ hD a h))) hActive (fun a h => ?_)
+      (fun r n z eq i hi => (boxes r n z eq i hi).1)
       (List.all_eq_true.mp hAlloc.2.2.1 _ found)
     have bounds := frameSpillPrivate_subset_backendPrivate (checkFrameLayout_max hLay).2 hCert hSpLo hSpHi
       (p := p) (hPrivEq ▸ hD a h)

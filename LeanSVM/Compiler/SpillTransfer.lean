@@ -8184,6 +8184,7 @@ def callSiteRetVal (useWalk : Bool) (callerEnv : SpillEnv) (summary : SpillCallS
     the join over all returns, and the join over the returns whose first word may be 0 applies on that branch only. -/
 def anyAccount : SpillVal → SpillVal
   | .accWalk false .nonDup => .accWalk false (.someAcc true)
+  | .accWalkOff .nonDup off => .accWalkOff (.someAcc true) off
   | v => v
 
 theorem anyAccount_models {ws : SpillWalkSpec} {k : Nat} {sp frameLo : Int} {v : SpillVal} {b : UInt64}
@@ -8193,6 +8194,9 @@ theorem anyAccount_models {ws : SpillWalkSpec} {k : Nat} {sp frameLo : Int} {v :
   · simp only [SpillVal.ModelsWalk, WalkKind.Satisfies] at h ⊢
     obtain ⟨⟨hk, full⟩, eq⟩ := h
     exact ⟨k, hk, fun _ => full, eq⟩
+  · simp only [SpillVal.ModelsWalk, WalkKind.Satisfies] at h ⊢
+    obtain ⟨⟨hk, full⟩, lo, hi, eq⟩ := h
+    exact ⟨lo, hi, k, hk, fun _ => full, eq⟩
   · exact h
 
 /-- What the caller knows about the second result of a `callTagWord`. -/
