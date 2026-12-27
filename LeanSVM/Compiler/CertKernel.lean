@@ -448,7 +448,8 @@ def certify (env : Environment) (targetMod : String) (entry : Name)
   let compile (name : String) : IO IO.Process.Output :=
     IO.Process.output
       { cmd := "lake",
-        args := #["env", "lean", "-R", dir.toString, "-o", (dir / s!"{name}.olean").toString,
+        args := #["env", "lean"] ++ (if jobs == 1 then #["-DElab.async=false"] else #[]) ++
+          #["-R", dir.toString, "-o", (dir / s!"{name}.olean").toString,
           (dir / s!"{name}.lean").toString],
         env := #[("LEAN_PATH", some leanPath)] }
   let mut outs : List IO.Process.Output := []
